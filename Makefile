@@ -5,7 +5,7 @@ CFLAGS  += $(shell pkg-config --cflags $(PKGS)) -Ibuild
 LDLIBS   = $(shell pkg-config --libs $(PKGS)) -lm
 PREFIX  ?= $(HOME)/.local
 
-PROTOS   = wlr-layer-shell-unstable-v1 xdg-output-unstable-v1 xdg-shell
+PROTOS   = wlr-layer-shell-unstable-v1 xdg-output-unstable-v1 xdg-shell ext-idle-notify-v1
 PSRC     = $(PROTOS:%=build/%-protocol.c)
 PHDR     = $(PROTOS:%=build/%-client-protocol.h)
 

@@ -8,3 +8,14 @@ y ondas que se expanden, sincronizadas, por todos los monitores. Sin contraseña
 
 Ligero: la escena se calcula por celda de carácter (pasada 1, textura pequeña) y la pasada 2 solo
 copia glifos. ~0,6 % de un núcleo de CPU. Pixel shift lento y deriva del corazón para la OLED.
+
+## Salto automático
+
+`latido --daemon` (arranca con Hyprland) salta tras `minutos` sin actividad. No salta con música o
+vídeo sonando (MPRIS + inhibidores de inactividad), con un juego abierto (Steam o la lista `juegos`),
+con una ventana a pantalla completa ni mientras se usa un mando; un botón del mando lo quita.
+
+## Ajustes
+
+`~/.config/latido/latido.conf` (se crea solo, en castellano y comentado). Los cambios valen para el
+próximo salto; el tiempo de espera, al momento. `LATIDO_DEBUG=1 latido --daemon` explica qué hace.

@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#include <signal.h>
+#include <strings.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -28,6 +32,7 @@
 
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
+#include "ext-idle-notify-v1-client-protocol.h"
 #include "vessels.h" // árbol de vasos trazado sobre la imagen (tools/vessels.py)
 
 #define LEVELS 64
@@ -510,15 +515,292 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {
 static const struct wl_registry_listener reg_listener = { reg_global, reg_remove };
 
 // ---------------------------------------------------------------- main
+// ---------------------------------------------------------------- ajustes (~/.config/latido/latido.conf)
+static double opt_minutes = 20;
+static bool opt_media = true, opt_games = true, opt_fullscreen = true, opt_pads = true;
+static char opt_gamelist[512] = "gamescope, eden, ryujinx, rpcs3, pcsx2, dolphin-emu, retroarch, cemu, shadps4";
+static char opt_ignore[512] = "glasslauncher";
+static char conf_path[512];
+
+static const char *CONF_TEMPLATE =
+"# Ajustes de latido, el salvapantallas del corazón.\n"
+"# Cambia lo que hay después del \"=\" y guarda: se aplica la próxima vez que salte\n"
+"# (el tiempo de espera, al momento). Una línea que empieza por # es solo un comentario.\n"
+"\n"
+"# --- Cuándo salta solo ----------------------------------------------------------\n"
+"\n"
+"# Minutos sin tocar ratón, teclado ni mando. 0 = nunca salta solo (solo con Win+L).\n"
+"minutos = 20\n"
+"\n"
+"# No saltar mientras suena música o un vídeo (cualquier reproductor o el navegador).\n"
+"respetar_reproduccion = si\n"
+"\n"
+"# No saltar con un juego abierto (los de Steam y los de la lista de abajo).\n"
+"respetar_juegos = si\n"
+"\n"
+"# No saltar si hay una ventana a pantalla completa.\n"
+"respetar_pantalla_completa = si\n"
+"\n"
+"# Contar los mandos como actividad (jugar solo con el mando no lo hace saltar)\n"
+"# y quitar el salvapantallas al pulsar un botón del mando.\n"
+"vigilar_mandos = si\n"
+"\n"
+"# Programas que cuentan como juego, separados por comas.\n"
+"juegos = gamescope, eden, ryujinx, rpcs3, pcsx2, dolphin-emu, retroarch, cemu, shadps4\n"
+"\n"
+"# Programas que se abren a través de Steam pero NO son un juego.\n"
+"no_son_juegos = glasslauncher\n"
+"\n"
+"# --- Cómo se ve ------------------------------------------------------------------\n"
+"\n"
+"# Monitor donde late el corazón (en los demás solo van las ondas).\n"
+"monitor_corazon = DP-2\n"
+"\n"
+"# Latidos por minuto.\n"
+"latidos = 66\n"
+"\n"
+"# Velocidad de las ondas (píxeles por segundo).\n"
+"velocidad_ondas = 650\n"
+"\n"
+"# Inclinación del corazón en grados (positivo = hacia la derecha, 0 = recto).\n"
+"inclinacion = 20\n"
+"\n"
+"# Tamaño de las letras en píxeles (más pequeño = más detalle).\n"
+"tamano_letra = 10\n"
+"\n"
+"# Imágenes por segundo (30 gasta la mitad; 60 va más suave).\n"
+"fps = 60\n"
+"\n"
+"# Imagen del corazón (dibujo rojo sobre negro). Vacío = la de siempre.\n"
+"# Los vasos con sangre están trazados para la imagen original.\n"
+"imagen =\n";
+
+static char *trim(char *s) {
+	while (*s == ' ' || *s == '\t') s++;
+	char *e = s + strlen(s);
+	while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
+	return s;
+}
+static bool yes(const char *v) { return !strcasecmp(v, "si") || !strcasecmp(v, "sí") || !strcasecmp(v, "yes") || !strcmp(v, "1") || !strcasecmp(v, "true"); }
+
+static void load_config(void) {
+	const char *xc = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+	char dir[480];
+	if (xc) snprintf(dir, sizeof dir, "%s/latido", xc); else snprintf(dir, sizeof dir, "%s/.config/latido", home ? home : "");
+	snprintf(conf_path, sizeof conf_path, "%s/latido.conf", dir);
+	FILE *f = fopen(conf_path, "r");
+	if (!f) {
+		mkdir(dir, 0755);
+		FILE *w = fopen(conf_path, "w");
+		if (w) { fputs(CONF_TEMPLATE, w); fclose(w); }
+		return;
+	}
+	static char store[16][512]; int si = 0; // valores de texto que deben vivir
+	char line[1024];
+	while (fgets(line, sizeof line, f)) {
+		char *l = trim(line);
+		if (!*l || *l == '#') continue;
+		char *eq = strchr(l, '=');
+		if (!eq) continue;
+		*eq = 0;
+		char *k = trim(l), *v = trim(eq + 1);
+		if (!strcmp(k, "minutos")) opt_minutes = atof(v);
+		else if (!strcmp(k, "respetar_reproduccion")) opt_media = yes(v);
+		else if (!strcmp(k, "respetar_juegos")) opt_games = yes(v);
+		else if (!strcmp(k, "respetar_pantalla_completa")) opt_fullscreen = yes(v);
+		else if (!strcmp(k, "vigilar_mandos")) opt_pads = yes(v);
+		else if (!strcmp(k, "juegos")) snprintf(opt_gamelist, sizeof opt_gamelist, "%s", v);
+		else if (!strcmp(k, "no_son_juegos")) snprintf(opt_ignore, sizeof opt_ignore, "%s", v);
+		else if (!strcmp(k, "monitor_corazon") && *v && si < 16) opt_heart = strcpy(store[si++], v);
+		else if (!strcmp(k, "latidos") && atof(v) > 0) opt_bpm = atof(v);
+		else if (!strcmp(k, "velocidad_ondas") && atof(v) > 0) opt_speed = atof(v);
+		else if (!strcmp(k, "inclinacion")) opt_tilt = atof(v);
+		else if (!strcmp(k, "tamano_letra") && atoi(v) >= 6) opt_font_px = atoi(v);
+		else if (!strcmp(k, "fps") && atof(v) >= 10) opt_fps = atof(v);
+		else if (!strcmp(k, "imagen") && *v && si < 16) opt_image = strcpy(store[si++], v);
+	}
+	fclose(f);
+}
+
+// ---------------------------------------------------------------- vigilante (latido --daemon)
+// Salta tras `minutos` sin actividad. El aviso de inactividad de Wayland ya respeta a quien pide
+// mantener la pantalla (vídeos); además: reproducción (MPRIS), juegos, pantalla completa y mandos.
+static struct ext_idle_notifier_v1 *idle_notifier;
+static struct ext_idle_notification_v1 *idle_note;
+static bool is_idle;
+static double last_pad;
+
+static bool dbg;
+static void idled(void *d, struct ext_idle_notification_v1 *n) { is_idle = true; if (dbg) fprintf(stderr, "latido: inactivo\n"); }
+static void resumed(void *d, struct ext_idle_notification_v1 *n) { is_idle = false; if (dbg) fprintf(stderr, "latido: actividad\n"); }
+static const struct ext_idle_notification_v1_listener idle_listener = { idled, resumed };
+
+static void d_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
+	if (!strcmp(iface, wl_seat_interface.name) && !seat) seat = wl_registry_bind(r, name, &wl_seat_interface, 1);
+	else if (!strcmp(iface, ext_idle_notifier_v1_interface.name)) idle_notifier = wl_registry_bind(r, name, &ext_idle_notifier_v1_interface, 1);
+}
+static void d_remove(void *d, struct wl_registry *r, uint32_t name) {}
+static const struct wl_registry_listener d_reg = { d_global, d_remove };
+
+static void arm_idle(void) {
+	if (idle_note) { ext_idle_notification_v1_destroy(idle_note); idle_note = NULL; }
+	is_idle = false;
+	if (opt_minutes <= 0) return;
+	idle_note = ext_idle_notifier_v1_get_idle_notification(idle_notifier, (uint32_t)(opt_minutes * 60000), seat);
+	ext_idle_notification_v1_add_listener(idle_note, &idle_listener, NULL);
+}
+
+static bool cmd_has(const char *cmd, const char *needle) {
+	FILE *p = popen(cmd, "r");
+	if (!p) return false;
+	char buf[4096]; bool hit = false;
+	while (fgets(buf, sizeof buf, p)) if (strstr(buf, needle)) hit = true;
+	pclose(p);
+	return hit;
+}
+static bool in_list(const char *list, const char *s) { // s contiene alguno de la lista (comas)
+	char tmp[512]; snprintf(tmp, sizeof tmp, "%s", list);
+	for (char *t = strtok(tmp, ","); t; t = strtok(NULL, ",")) {
+		t = trim(t);
+		if (*t && strcasestr(s, t)) return true;
+	}
+	return false;
+}
+static bool game_running(void) {
+	DIR *dp = opendir("/proc");
+	if (!dp) return false;
+	struct dirent *e; bool hit = false;
+	while (!hit && (e = readdir(dp))) {
+		if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+		char p[300], buf[2048]; snprintf(p, sizeof p, "/proc/%s/cmdline", e->d_name);
+		int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) continue;
+		ssize_t n = read(fd, buf, sizeof buf - 1); close(fd);
+		if (n <= 0) continue;
+		for (ssize_t i = 0; i < n; i++) if (!buf[i]) buf[i] = ' ';
+		buf[n] = 0;
+		if (in_list(opt_ignore, buf)) continue;
+		if (strstr(buf, "SteamLaunch AppId=")) hit = true;      // juego lanzado por Steam
+		else {                                                  // nombre del programa en la lista
+			char *sp = strchr(buf, ' '); if (sp) *sp = 0;
+			char *base = strrchr(buf, '/'); base = base ? base + 1 : buf;
+			if (in_list(opt_gamelist, base)) hit = true;
+		}
+	}
+	closedir(dp);
+	return hit;
+}
+static const char *blocked(void) {
+	if (opt_pads && mono() - last_pad < opt_minutes * 60) return "mando";
+	if (opt_media && cmd_has("playerctl -a status 2>/dev/null", "Playing")) return "reproduciendo";
+	if (opt_fullscreen && cmd_has("hyprctl -j activewindow 2>/dev/null", "\"fullscreen\": 2")) return "pantalla completa";
+	if (opt_fullscreen && cmd_has("hyprctl -j activewindow 2>/dev/null", "\"fullscreen\": 1")) return "pantalla completa";
+	if (opt_games && game_running()) return "juego";
+	return NULL;
+}
+
+#define MAXPADS 8
+static int pads[MAXPADS], npads;
+static void scan_pads(void) {
+	for (int i = 0; i < npads; i++) close(pads[i]);
+	npads = 0;
+	if (!opt_pads) return;
+	for (int i = 0; i < 16 && npads < MAXPADS; i++) {
+		char p[32]; snprintf(p, sizeof p, "/dev/input/js%d", i);
+		int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd >= 0) pads[npads++] = fd;
+	}
+}
+
+static int daemon_main(void) {
+	const char *rt = getenv("XDG_RUNTIME_DIR");
+	char lockp[512]; snprintf(lockp, sizeof lockp, "%s/latido-daemon.lock", rt ? rt : "/tmp");
+	int lfd = open(lockp, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB)) { fprintf(stderr, "latido: el vigilante ya está en marcha\n"); return 0; }
+	signal(SIGCHLD, SIG_IGN); // sin zombis
+	dbg = getenv("LATIDO_DEBUG") != NULL;
+
+	dpy = wl_display_connect(NULL);
+	if (!dpy) { fprintf(stderr, "latido: sin Wayland\n"); return 1; }
+	struct wl_registry *reg = wl_display_get_registry(dpy);
+	wl_registry_add_listener(reg, &d_reg, NULL);
+	wl_display_roundtrip(dpy);
+	if (!idle_notifier || !seat) { fprintf(stderr, "latido: el compositor no avisa de la inactividad\n"); return 1; }
+
+	struct stat st; time_t conf_mtime = 0;
+	if (!stat(conf_path, &st)) conf_mtime = st.st_mtime;
+	arm_idle();
+	scan_pads();
+	last_pad = -1e9;
+	pid_t child = 0;
+	double last_check = 0, last_scan = mono();
+
+	int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+	struct itimerspec its = { { 5, 0 }, { 5, 0 } };
+	timerfd_settime(tfd, 0, &its, NULL);
+
+	for (;;) {
+		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
+		wl_display_flush(dpy);
+		struct pollfd pf[2 + MAXPADS] = { { wl_display_get_fd(dpy), POLLIN, 0 }, { tfd, POLLIN, 0 } };
+		for (int i = 0; i < npads; i++) pf[2 + i] = (struct pollfd){ pads[i], POLLIN, 0 };
+		if (poll(pf, 2 + npads, -1) < 0 && errno != EINTR) { wl_display_cancel_read(dpy); break; }
+		if (pf[0].revents & POLLIN) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
+		if (pf[0].revents & (POLLERR | POLLHUP)) break;
+		if (wl_display_dispatch_pending(dpy) < 0) break;
+
+		bool alive = child > 0 && kill(child, 0) == 0;
+		if (!alive) child = 0;
+		for (int i = 0; i < npads; i++) {
+			if (pf[2 + i].revents & (POLLERR | POLLHUP)) { last_scan = 0; continue; }
+			if (!(pf[2 + i].revents & POLLIN)) continue;
+			struct { uint32_t time; int16_t value; uint8_t type, number; } ev;
+			bool real = false;
+			while (read(pads[i], &ev, sizeof ev) == sizeof ev) if (!(ev.type & 0x80)) real = true; // 0x80 = estado inicial
+			if (!real) continue;
+			last_pad = mono();
+			if (child) kill(child, SIGTERM); // un botón del mando quita el salvapantallas
+		}
+		if (pf[1].revents & POLLIN) {
+			uint64_t x; if (read(tfd, &x, sizeof x) < 0) {}
+			if (!stat(conf_path, &st) && st.st_mtime != conf_mtime) {
+				conf_mtime = st.st_mtime;
+				load_config();
+				arm_idle();
+				last_scan = 0;
+			}
+			if (mono() - last_scan > 60) { scan_pads(); last_scan = mono(); } // mandos conectados después
+		}
+		if (is_idle && !child && mono() - last_check >= 15) {
+			last_check = mono();
+			const char *why = blocked();
+			if (dbg) fprintf(stderr, "latido: %s\n", why ? why : "salta");
+			if (!why) {
+				child = fork();
+				if (child == 0) {
+					setsid();
+					execl("/proc/self/exe", "latido", (char *)NULL);
+					_exit(127);
+				}
+				if (child < 0) child = 0;
+			}
+		}
+	}
+	return 0;
+}
+
 static void usage(void) {
+	puts("latido --daemon   (vigilante: salta tras los minutos de inactividad de latido.conf)");
 	puts("latido [--heart SALIDA] [--fps N] [--bpm N] [--speed PX/S] [--font PATRÓN|RUTA] [--font-size PX] [--image PNG] [--tilt GRADOS] [--timeout S]");
 	exit(0);
 }
 
 int main(int argc, char **argv) {
+	load_config(); // ~/.config/latido/latido.conf; lo de la línea de órdenes manda sobre él
+	bool daemon = false;
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
 		if (!strcmp(a, "-h") || !strcmp(a, "--help")) usage();
+		else if (!strcmp(a, "--daemon")) { daemon = true; continue; }
 		else if (!v) usage();
 		else if (!strcmp(a, "--heart")) opt_heart = v;
 		else if (!strcmp(a, "--fps")) opt_fps = atof(v);
@@ -533,6 +815,7 @@ int main(int argc, char **argv) {
 		i++;
 	}
 
+	if (daemon) return daemon_main();
 	// una sola instancia
 	const char *rt = getenv("XDG_RUNTIME_DIR");
 	char lockp[512]; snprintf(lockp, sizeof lockp, "%s/latido.lock", rt ? rt : "/tmp");
