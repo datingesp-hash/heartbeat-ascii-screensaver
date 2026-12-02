@@ -9,7 +9,7 @@ PROTOS   = wlr-layer-shell-unstable-v1 xdg-output-unstable-v1 xdg-shell
 PSRC     = $(PROTOS:%=build/%-protocol.c)
 PHDR     = $(PROTOS:%=build/%-client-protocol.h)
 
-latido: latido.c $(PSRC) $(PHDR)
+latido: latido.c build/vessels.h $(PSRC) $(PHDR)
 	$(CC) $(CFLAGS) -o $@ latido.c $(PSRC) $(LDLIBS)
 
 build/%-protocol.c: protocol/%.xml
@@ -19,6 +19,10 @@ build/%-protocol.c: protocol/%.xml
 build/%-client-protocol.h: protocol/%.xml
 	@mkdir -p build
 	wayland-scanner client-header $< $@
+
+build/vessels.h: tools/vessels.py
+	@mkdir -p build
+	python3 tools/vessels.py | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$$/\\n"/' | { echo "#define VESSELS_GLSL \\"; sed 's/$$/ \\/'; echo; } > $@
 
 install: latido
 	install -Dm755 latido $(PREFIX)/bin/latido
