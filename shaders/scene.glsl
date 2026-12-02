@@ -86,6 +86,41 @@ void flesh(vec2 q,float u,float a,float t,inout float I,inout vec3 col){
   col=mix(col,vec3(1.,.52,.42),wet*.6);
   col=mix(col,vec3(.48,0.,.02),smoothstep(.35,.9,u)*.75); // sangre que se acumula abajo
 }
+// Gota con física. Sin campo debajo cae como siempre. Si cae sobre el campo de la contraseña, choca con
+// su parte de arriba, se aplasta, resbala acelerando hacia el borde más cercano dejando un rastro de
+// sangre sobre la caja, y al llegar al borde cae al vacío.
+bool gBox;float gBoxTop,gBoxX,gPx;vec2 gCI;
+void drop(vec2 q,vec2 p0,float P,float ph0,float t,inout float I,inout vec3 col){
+  const float r=.012;
+  vec3 BL=vec3(.5,0.,.02);
+  if(!(gBox&&abs(p0.x)<gBoxX&&p0.y<gBoxTop-r)){
+    float dy=fract(t/P+ph0);
+    vec2 dp=vec2(p0.x,p0.y+.5*dy*dy);
+    if(length((q-dp)*vec2(1.,.6))<r){I=.95;col=BL;}
+    return;
+  }
+  float g=1./(P*P),P2=P*2.4,tau=fract(t/P+ph0)*P2;  // ciclo más largo: cae, resbala y vuelve a caer
+  tau=fract(t/P2+ph0)*P2;
+  float th=sqrt(2.*max(gBoxTop-r*.55-p0.y,0.)/g);   // momento del choque
+  float dir=p0.x>=0.?1.:-1.;
+  const float acc=.3;                                // la sangre se pega: arranca despacio y acelera
+  float te=th+sqrt(2.*(gBoxX-abs(p0.x)+.01)/acc);    // llega al borde
+  vec2 dp;vec2 sq=vec2(1.,.6);
+  if(tau<th)dp=vec2(p0.x,p0.y+.5*g*tau*tau);
+  else if(tau<te){float ts=tau-th;dp=vec2(p0.x+dir*.5*acc*ts*ts,gBoxTop-r*.55);sq=vec2(.6,1.5);
+    if(ts<.12)sq=vec2(mix(.45,.6,ts/.12),mix(1.9,1.5,ts/.12));} // aplastón del impacto
+  else{float tf=tau-te;dp=vec2(dir*(gBoxX+.012),gBoxTop-r*.3+.5*g*tf*tf);sq=vec2(1.,mix(.9,.6,clamp(tf*3.,0.,1.)));}
+  if(length((q-dp)*sq)<r){I=.95;col=BL;}
+  // rastro sobre la caja (la fila de celdas justo encima del borde), que se va secando
+  if(tau>th&&gCI.y==-3.){
+    float xe=tau<te?dp.x:dir*gBoxX;
+    float x=gCI.x*uCell.x/gPx;
+    if(x>min(p0.x,xe)&&x<max(p0.x,xe)){
+      float fade=1.-smoothstep(P2*.55,P2*.95,tau);
+      if(fade>.05){I=max(I,.5*fade+.1);col=vec3(.5,0.,.03);}
+    }
+  }
+}
 // colgajo que cuelga de E con largo L, balanceándose
 bool flap(vec2 q,vec2 E,float L,float w,float lean,float ph0,float t,inout float I,inout vec3 col){
   float u=(q.y-E.y)/L;
@@ -137,6 +172,13 @@ void main(){
     float ang=.2*smoothstep(.27,1.,op);
     vec2 piv=vec2(0.,1.15);
     gSep=sep;gAng=ang;gPiv=piv;
+    // geometría del campo de contraseña en unidades de q (para que las gotas choquen con él)
+    float bsc=1.+.045*lub+.025*dub;
+    gPx=uR*bsc;
+    gCI=floor((gp-uHeart)/uCell+.5);
+    gBox=uLock>.5&&smoothstep(.55,.85,op)>.5;
+    gBoxX=(floor(min(uR*.46,sep*uR*.92)/uCell.x)+.5)*uCell.x/gPx;
+    gBoxTop=-2.5*uCell.y/gPx;
     vec2 ql=rot(-ang)*(q+vec2(sep,0.)-piv)+piv;
     vec2 qr=rot(ang)*(q-vec2(sep,0.)-piv)+piv;
     bool onL=ql.x<crack(ql.y),onR=qr.x>crack(qr.y);
@@ -185,9 +227,7 @@ void main(){
           if(abs(d)<1.)flesh(q,d,s,t,I,col);
           // gota que cuelga del punto más bajo de las tiras enteras
           if(snap>2.){
-            float dy=fract(t*.35+h2);
-            vec2 dp=vec2(mix(A.x,B.x,.5),mix(A.y,B.y,.5)+sag+th*.6+.5*dy*dy);
-            if(length((q-dp)*vec2(1.,.6))<.012){I=.95;col=vec3(.5,0.,.02);}
+            drop(q,vec2(mix(A.x,B.x,.5),mix(A.y,B.y,.5)+sag+th*.6),1./.35,h2,t,I,col);
           }
         } else {
           float L=min(.08+.9*(op-snap),.26+.22*h1);
@@ -220,9 +260,7 @@ void main(){
         if(abs(d)<1.)flesh(q,d,s,t,I,col);
         // gota desde el punto más bajo de la tira
         float sl=clamp(.5+(B.y-A.y)/(8.*max(sag,.01)),.1,.9);
-        float dyy=fract(t*.32+float(k)*.37);
-        vec2 dp=vec2(mix(A.x,B.x,sl),mix(A.y,B.y,sl)+sag*4.*sl*(1.-sl)+th*.6+.5*dyy*dyy);
-        if(length((q-dp)*vec2(1.,.6))<.012){I=.95;col=vec3(.5,0.,.02);}
+        drop(q,vec2(mix(A.x,B.x,sl),mix(A.y,B.y,sl)+sag*4.*sl*(1.-sl)+th*.6),1./.32,float(k)*.37,t,I,col);
       }
     }
     // campo de contraseña: rectángulo ASCII rojo; cada carácter escrito es un símbolo que cambia sin parar
