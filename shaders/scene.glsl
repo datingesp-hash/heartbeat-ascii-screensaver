@@ -205,18 +205,24 @@ void main(){
         float L=(.1+.22*h2)*smoothstep(.35,.8,op);
         flap(q,E,L,.022+.018*h2,left?.03:-.03,float(k)*1.7+5.,t,I,col);
       }
-      // gotas de sangre que caen de los bordes rotos
-      for(int k=0;k<12;k++){
-        float h1=hash(vec2(k,11.)),h2=hash(vec2(k,13.)),h3=hash(vec2(k,17.));
-        float st=.3+h3*1.6,per=1.6+h2*1.4;
-        if(uOpenT<st)continue;
-        float age=mod(uOpenT-st,per);
-        float y0=-.45+h2*.75;
-        float x0=(h1<.5?-1.:1.)*(sep*.97-.015-.03*h3)+crack(y0);
-        vec2 pos=vec2(x0,y0+.55*age*age);
-        float r=.014+.008*h1;
-        if(length((q-pos)*vec2(1.,.55))<r){I=.95;col=vec3(.5,0.,.02);}
-        else if(abs(q.x-pos.x)<.005&&q.y<pos.y&&q.y>pos.y-.1*min(age,1.)){I=max(I,.55);col=vec3(.42,0.,.03);}
+      // dos tiras más arriba y en diagonal (un extremo más alto que el otro); no se rompen
+      for(int k=0;k<2;k++){
+        float y0=k==0?-.74:-.5, dy=k==0?.24:-.2;
+        float w0=k==0?.05:.042;
+        vec2 A=fwdL(vec2(crack(y0)-.004,y0)),B=fwdR(vec2(crack(y0+dy)+.004,y0+dy));
+        float s=(q.x-A.x)/max(B.x-A.x,1e-3);
+        if(s<0.||s>1.)continue;
+        float mid=1.-abs(2.*s-1.);
+        float sag=(.015+.2*smoothstep(.2,1.,op))+.014*sin(t*1.2+float(k)*2.7)*smoothstep(.3,1.,op);
+        float yc=mix(A.y,B.y,s)+sag*4.*s*(1.-s);
+        float th=w0*mix(1.,.42,mid);
+        float d=(q.y-yc)/th;
+        if(abs(d)<1.)flesh(q,d,s,t,I,col);
+        // gota desde el punto más bajo de la tira
+        float sl=clamp(.5+(B.y-A.y)/(8.*max(sag,.01)),.1,.9);
+        float dyy=fract(t*.32+float(k)*.37);
+        vec2 dp=vec2(mix(A.x,B.x,sl),mix(A.y,B.y,sl)+sag*4.*sl*(1.-sl)+th*.6+.5*dyy*dyy);
+        if(length((q-dp)*vec2(1.,.6))<.012){I=.95;col=vec3(.5,0.,.02);}
       }
     }
     // campo de contraseña: rectángulo ASCII rojo; cada carácter escrito es un símbolo que cambia sin parar
