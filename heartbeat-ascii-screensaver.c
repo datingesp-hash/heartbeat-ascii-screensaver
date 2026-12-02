@@ -185,7 +185,12 @@ static void lock_key(uint32_t key) {
 		}
 		return;
 	}
-	if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { if (pwlen) submit(true); return; }
+	bool opener = sym == XKB_KEY_space || sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter;
+	if (opener && !pwlen) { // con el campo vacío, Espacio/Enter solo abren el corazón (no se escriben)
+		if (open_target < 1) { open_target = 1; if (open_start < 0) open_start = mono() - t0; }
+		return;
+	}
+	if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { submit(true); return; }
 	char u[16];
 	int n = xkb_state_key_get_utf8(xkb_st, key + 8, u, sizeof u);
 	if (n <= 0 || (unsigned char)u[0] < 0x20 || u[0] == 0x7f || pwlen + n >= (int)sizeof pw - 1) return;
@@ -763,7 +768,8 @@ static const char *CONF_TEMPLATE =
 "# --- Password ---------------------------------------------------------------------\n"
 "\n"
 "# true = your user password is needed to close it (a real session lock).\n"
-"# The first key tears the heart open and already counts; it unlocks as soon as the\n"
+"# The first key tears the heart open and already counts (Space or Enter only open it,\n"
+"# without typing); it unlocks as soon as the\n"
 "# password is right, no Enter needed. Escape clears. false = any key or click closes it.\n"
 "require_password = false\n"
 "\n"

@@ -10,7 +10,7 @@ characters on black, and every pixel keeps changing, which is kind to OLED scree
   fullscreen.
 - Any key or click closes it.
 - Optional password lock: the first key tears the heart in half, and a red ASCII password field
-  appears in the gap. It unlocks as soon as the password is right, without pressing Enter.
+  appears in the gap (Space or Enter just open it, without typing anything). It unlocks as soon as the password is right, without pressing Enter.
 - Optional clock in any corner of the heart monitor (12 or 24 h): tall, rounded digits that light
   up when a wave passes, with blood drops that form, fall and splash into puddles at the bottom.
 - Fast and light: about 0.6 % of one CPU core, drawn on the GPU.
