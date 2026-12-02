@@ -20,6 +20,7 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <fontconfig/fontconfig.h>
+#include <png.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <wayland-client.h>
@@ -33,8 +34,10 @@
 // ---------------------------------------------------------------- opciones
 static const char *opt_heart = "DP-2";
 static double opt_fps = 60, opt_bpm = 66, opt_speed = 650, opt_timeout = 0;
-static int opt_font_px = 12;
+static int opt_font_px = 10;
 static const char *opt_font = "monospace:style=Bold";
+static const char *opt_image = NULL;
+static double opt_tilt = 20; // grados; positivo = inclinado hacia la derecha
 
 // ---------------------------------------------------------------- estado
 struct output {
@@ -67,7 +70,8 @@ static double t0, now_t;
 static EGLDisplay edpy;
 static EGLContext ectx;
 static EGLConfig ecfg;
-static GLuint prog_scene, prog_glyph, atlas_tex;
+static GLuint prog_scene, prog_glyph, atlas_tex, img_tex;
+static bool has_img;
 static int cell_w, cell_h;
 
 static double mono(void) {
@@ -85,139 +89,64 @@ static const char *VS =
 static const char *FS_SCENE =
 "#version 300 es\n"
 "precision highp float;\n"
-"uniform float uT,uPeriod,uSpeed,uHeartOn,uR;\n"
+"uniform float uT,uPeriod,uSpeed,uHeartOn,uR,uTilt,uHasImg;\n"
 "uniform vec2 uOrigin,uCell,uShift,uHeart;\n"
+"uniform sampler2D uImg;\n"
 "out vec4 o;\n"
-"const vec3 L=vec3(-.4762,.5821,.6595);\n"
 "float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}\n"
 "float noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);\n"
 "  return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),u.x),u.y);}\n"
 "float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<4;i++){s+=a*noise(p);p=p*2.03+vec2(1.7,9.2);a*=.5;}return s/.9375;}\n"
 "mat2 rot(float a){float c=cos(a),s=sin(a);return mat2(c,-s,s,c);}\n"
-"float sdEl(vec2 p,vec2 r){float k0=length(p/r),k1=length(p/(r*r));return k0*(k0-1.)/k1;}\n"
-"float smin(float a,float b,float k){float h=clamp(.5+.5*(b-a)/k,0.,1.);return mix(b,a,h)-k*h*(1.-h);}\n"
-"\n"
-"// ---- cuerpo: ventrículos inclinados (punta abajo a la derecha), base, aurícula derecha, orejuela izquierda\n"
-"float gV,gA; // distancias a ventrículos y aurícula (para el surco coronario)\n"
-"vec2 vfr(vec2 p){return rot(.55)*(p-vec2(.08,-.12));}\n"
-"float body(vec2 p,float sys,float atr){\n"
-"  vec2 v=vfr(p);\n"
-"  if(v.y<0.)v.x*=1.+.6*(-v.y)/.72;\n"
-"  gV=sdEl(v,vec2(.48,.72)*(1.-.035*sys));\n"
-"  float base=sdEl(p-vec2(-.02,.33),vec2(.42,.25));\n"
-"  gA=sdEl(p-vec2(-.41,.30),vec2(.26,.29)*(1.-.06*atr));\n"
-"  float la=sdEl(rot(-.45)*(p-vec2(.44,.36)),vec2(.15,.075)*(1.-.08*atr));\n"
-"  float d=smin(gV,base,.12);d=smin(d,gA,.07);return smin(d,la,.04);\n"
-"}\n"
-"\n"
-"// ---- vasos: tubos con relieve\n"
-"float tD,tS,tQ,tK;vec2 tN;\n"
-"void tube(vec2 p,vec2 a,vec2 b,float ra,float rb,float s0,float k){\n"
-"  vec2 pa=p-a,ba=b-a;float h=clamp(dot(pa,ba)/dot(ba,ba),0.,1.);\n"
-"  float r=mix(ra,rb,h);vec2 off=pa-ba*h;float c=length(off),d=c-r;\n"
-"  if(d<tD){tD=d;tS=s0+h*length(ba);tQ=c/r;tN=off/max(c,1e-5);tK=k;}}\n"
-"void backVessels(vec2 p){tD=1e9;\n"
-"  tube(p,vec2(-.40,.45),vec2(-.36,1.02),.10,.095,0.,2.);              // vena cava superior\n"
-"  tube(p,vec2(-.12,.95),vec2(-.04,1.17),.12,.118,.62,0.);             // arco aórtico\n"
-"  tube(p,vec2(-.04,1.17),vec2(.16,1.27),.118,.112,.85,0.);\n"
-"  tube(p,vec2(.16,1.27),vec2(.36,1.19),.112,.106,1.07,0.);\n"
-"  tube(p,vec2(.36,1.19),vec2(.47,.93),.106,.10,1.29,0.);              // aorta descendente\n"
-"  tube(p,vec2(.47,.93),vec2(.49,.50),.10,.095,1.57,0.);\n"
-"  tube(p,vec2(-.06,1.19),vec2(-.18,1.64),.07,.058,.92,0.);           // tronco braquiocefálico\n"
-"  tube(p,vec2(.10,1.27),vec2(.11,1.68),.06,.05,1.02,0.);            // carótida\n"
-"  tube(p,vec2(.27,1.25),vec2(.37,1.64),.06,.05,1.17,0.);}           // subclavia\n"
-"void aortaAsc(vec2 p){tD=1e9;tube(p,vec2(-.05,.30),vec2(-.12,.96),.135,.122,0.,0.);}\n"
-"void pulmonary(vec2 p){tD=1e9;\n"
-"  tube(p,vec2(.11,.26),vec2(.21,.80),.125,.112,0.,1.);\n"
-"  tube(p,vec2(.21,.80),vec2(.53,.88),.085,.075,.55,1.);}\n"
-"\n"
-"void shadeTube(float t,float ph,out float I,out vec3 col){\n"
-"  float nz=sqrt(max(1.-tQ*tQ,0.));\n"
-"  vec3 n=vec3(tN*tQ,nz);\n"
-"  float dif=max(dot(n,L),0.),spec=pow(max(dot(reflect(-L,n),vec3(0,0,1)),0.),24.);\n"
-"  float flow;\n"
-"  if(tK<.5) flow=exp(-pow((tS-(ph-.06)*2.6)*6.,2.))*1.1+.22*(.5+.5*sin(tS*40.-t*7.));\n"
-"  else if(tK<1.5) flow=exp(-pow((tS-(ph-.06)*1.6)*7.,2.))*.7+.15*(.5+.5*sin(tS*40.-t*5.));\n"
-"  else flow=.22*(.5+.5*sin(tS*30.+t*3.));\n"
-"  I=(.2+.5*dif+.4*spec+.5*flow)*(.35+.65*smoothstep(0.,.35,nz));\n"
-"  vec3 c=tK<.5?vec3(1.,.07,.08):(tK<1.5?vec3(.66,.03,.24):vec3(.48,.02,.22));\n"
-"  col=mix(c*.45,c,dif);col=mix(col,vec3(1.,.45,.3),clamp(clamp(flow-.2,0.,1.)*.8+spec*.5,0.,1.));\n"
-"}\n"
-"\n"
 "void main(){\n"
 "  vec2 cell=floor(gl_FragCoord.xy);\n"
 "  vec2 gp=uOrigin+(cell+.5)*uCell-uShift;\n"
 "  float t=uT,ph=fract(t/uPeriod);\n"
 "  float lub=exp(-pow((ph-.05)/.045,2.)),dub=exp(-pow((ph-.30)/.04,2.)),beat=lub+.6*dub;\n"
-"  float atr=exp(-pow((ph-.93)/.04,2.));\n"
-"  // ondas: una por latido (y otra menor por el segundo tono), en coordenadas globales\n"
-"  float D=length(gp-uHeart)+(fbm(gp*.0025+vec2(t*.05,0.))-.5)*70.;\n"
-"  float ring=0.;\n"
+"  // Ondas: en cada latido la sangre sale disparada del centro del corazón (rápida por dentro) y, al\n"
+"  // llegar al borde, sigue como onda por todas las pantallas. Coordenadas globales: van sincronizadas.\n"
+"  float Dc=length(gp-uHeart);\n"
+"  float D=Dc+(fbm(gp*.0025+vec2(t*.05,0.))-.5)*70.;\n"
+"  float r0=uR*1.05, a0=.22*uPeriod;\n"
+"  float ring=0.,blood=0.;\n"
 "  for(int k=0;k<14;k++){\n"
 "    float age=(ph-.05)*uPeriod+float(k)*uPeriod;if(age<0.)continue;\n"
-"    float x=D-(uR*1.25+age*uSpeed),w=16.+age*6.,a=1.6/(1.+age*.45);\n"
+"    float r=age<a0?r0*age/a0:r0+(age-a0)*uSpeed;\n"
+"    float x=D-r,w=16.+age*6.,a=1.6/(1.+age*.45);\n"
 "    ring+=a*(exp(-x*x/(w*w))+.35*exp(-pow((x+2.4*w)/(.9*w),2.)));\n"
-"    float a2=age-.25*uPeriod;if(a2>0.){float x2=D-(uR*1.25+a2*uSpeed),w2=14.+a2*6.;ring+=.55*a*exp(-x2*x2/(w2*w2));}\n"
+"    blood+=exp(-pow((Dc-r)/(uR*.12),2.))*step(age,a0*1.3);\n"
+"    float a2=age-.25*uPeriod;if(a2>0.){float r2=a2<a0?r0*a2/a0:r0+(a2-a0)*uSpeed;float x2=D-r2,w2=14.+a2*6.;ring+=.55*a*exp(-x2*x2/(w2*w2));}\n"
 "  }\n"
 "  // fondo: humo rojo que fluye y se deforma al pasar las ondas\n"
-"  vec2 dir=(gp-uHeart)/max(length(gp-uHeart),1.);\n"
+"  vec2 dir=(gp-uHeart)/max(Dc,1.);\n"
 "  float n=fbm(gp*.004+vec2(t*.035,-t*.022)-dir*ring*.35);\n"
 "  float n2=noise(gp*.02+vec2(0.,t*.6));\n"
-"  float I=.13*smoothstep(.5,.95,n)+.05*n2*smoothstep(.45,.8,n)+.6*ring;\n"
+"  float bg=.13*smoothstep(.5,.95,n)+.05*n2*smoothstep(.45,.8,n);\n"
+"  if(uHeartOn>.5)bg*=mix(.2,1.,smoothstep(.8*uR,1.5*uR,Dc));\n"
+"  float I=bg+.6*ring;\n"
 "  vec3 col=mix(vec3(.35,0.,.04),vec3(1.,.06,.08),smoothstep(.1,.7,I));\n"
 "  col=mix(col,vec3(1.,.38,.22),smoothstep(.75,1.3,ring)*.6);\n"
-"  if(uHeartOn>.5){\n"
-"    vec2 p=(gp-uHeart)/uR;p.y=-p.y;\n"
-"    p/=1.+.055*lub+.03*dub;\n"
-"    p=rot(.3)*(p-vec2(0.,.2))+vec2(0.,.2); // todo el conjunto en diagonal\n"
-"    float d=body(p,lub+.5*dub,atr);\n"
-"    I*=mix(.25,1.,smoothstep(1.0,1.9,length(p-vec2(.1,.45))));\n"
-"    float halo=exp(-max(d,0.)*14.)*(.08+.25*beat);\n"
-"    I+=halo*.7;col=mix(col,vec3(.9,.03,.08),clamp(halo,0.,1.)*.5);\n"
-"    const float GAP=.016;\n"
-"    bool drawn=false;float lI;vec3 lc;\n"
-"    // capa 1: arco, ramas y vena cava (detrás)\n"
-"    backVessels(p);\n"
-"    if(tD<0.){shadeTube(t,ph,I,col);drawn=true;}\n"
-"    // capa 2: el corazón\n"
-"    if(d<0.){\n"
-"      float dV=gV,dA=gA;\n"
-"      vec2 e=vec2(.004,0.);\n"
-"      vec2 g=vec2(body(p+e.xy,lub,atr)-body(p-e.xy,lub,atr),body(p+e.yx,lub,atr)-body(p-e.yx,lub,atr))/(2.*e.x);\n"
-"      float z=sqrt(clamp(-d/.4,0.,1.));\n"
-"      vec3 nr=normalize(vec3(g*.6/max(z,.12),1.));\n"
-"      float dif=max(dot(nr,L),0.),spec=pow(max(dot(reflect(-L,nr),vec3(0,0,1)),0.),26.),rim=pow(1.-nr.z,2.);\n"
-"      vec2 v=vfr(p);\n"
-"      // fibras del miocardio, en espiral alrededor del eje largo\n"
-"      float fib=.5+.5*sin((v.x*1.4+v.y*.6)*55.+fbm(v*5.)*5.);\n"
-"      // surco coronario (entre aurícula y ventrículo) y descendente anterior\n"
-"      float sulc=(1.-smoothstep(.0,.035,abs(dA-dV)))*step(-.25,p.x+.0)*0.+(1.-smoothstep(.0,.03,abs(dA-dV)));\n"
-"      float lad=(1.-smoothstep(.01,.028,abs(v.x-(-.04+.06*sin(v.y*2.5+.4)))))*smoothstep(-.62,-.4,v.y)*smoothstep(.6,.45,v.y);\n"
-"      // ramas pequeñas: ruido en crestas, solo en ventrículos\n"
-"      float rn=abs(fbm(v*vec2(3.,2.2)+vec2(4.1,1.3))-.5);\n"
-"      float twig=(1.-smoothstep(.01,.024,rn))*smoothstep(.0,-.1,dV)*.7;\n"
-"      float vein=max(max(lad,sulc*.9),twig);\n"
-"      float sv=length(p-vec2(-.03,.35));\n"
-"      float pulse=smoothstep(.5,1.,sin(sv*24.-t*8.))*(.35+.85*beat);\n"
-"      // ola de contracción: de la punta hacia la base\n"
-"      float band=exp(-pow((-v.y-mix(.75,-.6,clamp((ph-.02)/.28,0.,1.)))*6.,2.))*step(ph,.34)*smoothstep(.1,-.1,dV);\n"
-"      float Ih=.3+.5*dif+.12*fib*z+.55*spec+.3*rim+.3*band+.1*beat;\n"
-"      float atrium=smoothstep(.02,-.04,dA-dV); // zona de aurícula: más oscura\n"
-"      Ih*=1.-.25*atrium;\n"
-"      Ih=mix(Ih,.22+.85*pulse,vein*.75);\n"
-"      vec3 hc=mix(vec3(.5,0.,.05),vec3(.95,.05,.09),clamp(dif*1.1,0.,1.));\n"
-"      hc=mix(hc,vec3(.6,.02,.2),atrium*.6);\n"
-"      hc=mix(hc,vec3(1.,.5,.42),clamp(spec*1.4,0.,1.));\n"
-"      hc=mix(hc,vec3(1.,.3,.12),vein*pulse);\n"
-"      hc=mix(hc,vec3(.45,0.,.16),vein*(1.-pulse)*.7);\n"
-"      float edge=1.-smoothstep(.003,.014,-d);\n"
-"      I=mix(Ih,.95,edge*.85);col=mix(hc,vec3(1.,.18,.12),edge*.7);drawn=true;\n"
-"    } else if(d<GAP&&drawn) I*=.12;\n"
-"    // capa 3: aorta ascendente; capa 4: tronco pulmonar (delante)\n"
-"    aortaAsc(p);\n"
-"    if(tD<0.){shadeTube(t,ph,I,col);drawn=true;} else if(tD<GAP&&drawn) I*=.12;\n"
-"    pulmonary(p);\n"
-"    if(tD<0.){shadeTube(t,ph,I,col);} else if(tD<GAP&&drawn) I*=.12;\n"
+"  if(uHeartOn>.5&&uHasImg>.5){\n"
+"    vec2 q=(gp-uHeart)/uR;\n"
+"    q/=1.+.045*lub+.025*dub;\n"
+"    q=rot(uTilt)*q;\n"
+"    vec2 uv=q*.5+.5;\n"
+"    if(all(greaterThan(uv,vec2(0.)))&&all(lessThan(uv,vec2(1.)))){\n"
+"      float v=texture(uImg,uv).r;\n"
+"      float glow=textureLod(uImg,uv,5.5).r;\n"
+"      if(v>.05){\n"
+"        float hv=pow(smoothstep(.05,.6,v),.8);\n"
+"        // sangre que fluye: ondulación suave hacia fuera sobre lo brillante (los vasos)\n"
+"        float flow=.5+.5*sin(length(q)*38.-t*5.+fbm(uv*6.)*4.);\n"
+"        float Ih=.12+hv*(.72+.15*flow*hv+.18*beat)+blood*hv*.9;\n"
+"        vec3 hc=mix(vec3(.45,0.,.05),vec3(1.,.05,.07),hv);\n"
+"        hc=mix(hc,vec3(1.,.42,.25),clamp(blood*hv*1.2+lub*hv*hv*.25,0.,1.));\n"
+"        I=Ih;col=hc;\n"
+"      } else {\n"
+"        float h=glow*(.35+.5*beat);\n"
+"        I+=h;col=mix(col,vec3(.85,.02,.07),clamp(h*2.,0.,1.));\n"
+"      }\n"
+"    }\n"
 "  }\n"
 "  I=clamp(I,0.,1.);\n"
 "  o=vec4(min(col*(.55+.65*I),vec3(1.)),I);\n"
@@ -325,6 +254,38 @@ static void build_atlas(void) {
 	FT_Done_Face(face); FT_Done_FreeType(ft);
 }
 
+// ---------------------------------------------------------------- imagen del corazón
+// Se usa el canal rojo (dibujo rojo sobre negro). Mipmaps: la GPU promedia la imagen por celda.
+static void load_image(void) {
+	char def[512];
+	const char *path = opt_image;
+	if (!path) {
+		const char *xd = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+		if (xd) snprintf(def, sizeof def, "%s/latido/heart.png", xd);
+		else snprintf(def, sizeof def, "%s/.local/share/latido/heart.png", home ? home : "");
+		path = def;
+	}
+	png_image im; memset(&im, 0, sizeof im); im.version = PNG_IMAGE_VERSION;
+	if (!png_image_begin_read_from_file(&im, path)) { fprintf(stderr, "latido: sin imagen %s\n", path); return; }
+	im.format = PNG_FORMAT_RGB;
+	uint8_t *rgb = malloc(PNG_IMAGE_SIZE(im));
+	if (!rgb || !png_image_finish_read(&im, NULL, rgb, 0, NULL)) { fprintf(stderr, "latido: imagen ilegible %s\n", path); free(rgb); return; }
+	size_t n = (size_t)im.width * im.height;
+	uint8_t *r = malloc(n);
+	for (size_t i = 0; i < n; i++) r[i] = rgb[i * 3];
+	glGenTextures(1, &img_tex);
+	glBindTexture(GL_TEXTURE_2D, img_tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, im.width, im.height, 0, GL_RED, GL_UNSIGNED_BYTE, r);
+	glGenerateMipmap(GL_TEXTURE_2D);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	free(r); free(rgb);
+	has_img = true;
+}
+
 // ---------------------------------------------------------------- render
 static struct output *heart_output(void) {
 	struct output *o, *first = NULL;
@@ -345,8 +306,8 @@ static void render(struct output *o, double t, struct output *ho) {
 	if (!o->configured || o->frame_pending) return;
 	eglMakeCurrent(edpy, o->es, o->es, ectx);
 
-	float R = ho ? ho->h * 0.33f : 470.f;
-	float hx = ho ? ho->x + ho->w * 0.5f - 0.1f * R : 0, hy = ho ? ho->y + ho->h * 0.5f + 0.48f * R : 0;
+	float R = ho ? ho->h * 0.47f : 600.f; // media anchura de la imagen en pantalla
+	float hx = ho ? ho->x + ho->w * 0.5f : 0, hy = ho ? ho->y + ho->h * 0.5f : 0;
 	hx += 8 * sin(t * 0.021); hy += 8 * cos(t * 0.017); // deriva lenta, nada queda fijo
 	float sx = floorf(3 + 3 * sinf(t * 0.013f)), sy = floorf(3 + 3 * cosf(t * 0.017f));
 
@@ -362,6 +323,10 @@ static void render(struct output *o, double t, struct output *ho) {
 	glUniform2f(glGetUniformLocation(prog_scene, "uCell"), cell_w, cell_h);
 	glUniform2f(glGetUniformLocation(prog_scene, "uShift"), sx, sy);
 	glUniform2f(glGetUniformLocation(prog_scene, "uHeart"), hx, hy);
+	glUniform1f(glGetUniformLocation(prog_scene, "uTilt"), opt_tilt * M_PI / 180.0);
+	glUniform1f(glGetUniformLocation(prog_scene, "uHasImg"), has_img);
+	glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, img_tex);
+	glUniform1i(glGetUniformLocation(prog_scene, "uImg"), 0);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
 
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -501,7 +466,7 @@ static const struct wl_registry_listener reg_listener = { reg_global, reg_remove
 
 // ---------------------------------------------------------------- main
 static void usage(void) {
-	puts("latido [--heart SALIDA] [--fps N] [--bpm N] [--speed PX/S] [--font PATRÓN|RUTA] [--font-size PX] [--timeout S]");
+	puts("latido [--heart SALIDA] [--fps N] [--bpm N] [--speed PX/S] [--font PATRÓN|RUTA] [--font-size PX] [--image PNG] [--tilt GRADOS] [--timeout S]");
 	exit(0);
 }
 
@@ -517,6 +482,8 @@ int main(int argc, char **argv) {
 		else if (!strcmp(a, "--font")) opt_font = v;
 		else if (!strcmp(a, "--font-size")) opt_font_px = atoi(v);
 		else if (!strcmp(a, "--timeout")) opt_timeout = atof(v);
+		else if (!strcmp(a, "--image")) opt_image = v;
+		else if (!strcmp(a, "--tilt")) opt_tilt = atof(v);
 		else usage();
 		i++;
 	}
@@ -555,6 +522,7 @@ int main(int argc, char **argv) {
 	prog_scene = link_prog(FS_SCENE);
 	prog_glyph = link_prog(FS_GLYPH);
 	build_atlas();
+	load_image();
 
 	wl_list_for_each(o, &outputs, link) create_surface(o);
 	started = true;

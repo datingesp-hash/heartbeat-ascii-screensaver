@@ -1,6 +1,6 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter
-PKGS     = wayland-client wayland-egl egl glesv2 freetype2 fontconfig
+PKGS     = wayland-client wayland-egl egl glesv2 freetype2 fontconfig libpng
 CFLAGS  += $(shell pkg-config --cflags $(PKGS)) -Ibuild
 LDLIBS   = $(shell pkg-config --libs $(PKGS)) -lm
 PREFIX  ?= $(HOME)/.local
@@ -22,6 +22,7 @@ build/%-client-protocol.h: protocol/%.xml
 
 install: latido
 	install -Dm755 latido $(PREFIX)/bin/latido
+	install -Dm644 assets/heart.png $(PREFIX)/share/latido/heart.png
 
 clean:
 	rm -rf build latido
