@@ -33,7 +33,13 @@
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "ext-idle-notify-v1-client-protocol.h"
-#include "vessels.h" // árbol de vasos trazado sobre la imagen (tools/vessels.py)
+#include "ext-session-lock-v1-client-protocol.h"
+#include <xkbcommon/xkbcommon.h>
+#include <pthread.h>
+#include <pwd.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 
 #define LEVELS 64
 
@@ -44,6 +50,27 @@ static int opt_font_px = 10;
 static const char *opt_font = "monospace:style=Bold";
 static const char *opt_image = NULL;
 static double opt_tilt = 20; // grados; positivo = inclinado hacia la derecha
+static bool opt_lock = false; // pedir la contraseña del usuario para quitarlo (bloqueo de sesión real)
+
+// ---------------------------------------------------------------- bloqueo con contraseña
+static struct ext_session_lock_manager_v1 *lock_mgr;
+static struct ext_session_lock_v1 *session_lock;
+static bool unlock_ok;
+static struct xkb_context *xkb_ctx;
+static struct xkb_keymap *xkb_km;
+static struct xkb_state *xkb_st;
+static char pw[256]; static int pwlen, pw_chars;
+static double open_val, open_target, open_start = -1, last_key, wrong_at = -1e9;
+// comprobación en un hilo aparte con unix_chkpwd (el ayudante de PAM): ~15 ms, no bloquea la animación
+static pthread_mutex_t chk_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t chk_cv = PTHREAD_COND_INITIALIZER;
+static char chk_buf[256];
+static unsigned chk_gen, chk_done, enter_gen;
+static volatile unsigned fail_gen;
+static volatile int chk_ok;
+static int chk_efd = -1;
+static char user_name[64];
+static const char *test_type;
 
 // ---------------------------------------------------------------- estado
 struct output {
@@ -55,6 +82,7 @@ struct output {
 	int x, y, w, h; // lógico, global
 	struct wl_surface *surf;
 	struct zwlr_layer_surface_v1 *layer;
+	struct ext_session_lock_surface_v1 *lsurf;
 	struct wl_egl_window *ewin;
 	EGLSurface es;
 	int sw, sh;     // tamaño configurado
@@ -87,120 +115,83 @@ static double mono(void) {
 static bool input_armed(void) { return mono() - t0 > 0.35; }
 static void quit(void) { if (input_armed()) running = false; }
 
+static bool check_pw(const char *p) {
+	int fd[2];
+	if (pipe2(fd, O_CLOEXEC)) return false;
+	pid_t pid = fork();
+	if (pid == 0) {
+		dup2(fd[0], 0);
+		execl("/usr/bin/unix_chkpwd", "unix_chkpwd", user_name, "nullok", (char *)NULL);
+		_exit(127);
+	}
+	close(fd[0]);
+	if (pid < 0) { close(fd[1]); return false; }
+	ssize_t w = write(fd[1], p, strlen(p) + 1); (void)w; // contraseña + '\0', como pam_unix
+	close(fd[1]);
+	int st = 0;
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+	return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+static void *checker(void *arg) {
+	char b[256];
+	for (;;) {
+		pthread_mutex_lock(&chk_mx);
+		while (chk_done == chk_gen) pthread_cond_wait(&chk_cv, &chk_mx);
+		unsigned g = chk_gen;
+		memcpy(b, chk_buf, sizeof b);
+		pthread_mutex_unlock(&chk_mx);
+		bool ok = b[0] && check_pw(b);
+		explicit_bzero(b, sizeof b);
+		pthread_mutex_lock(&chk_mx);
+		chk_done = g;
+		if (ok) chk_ok = 1; else if (g == enter_gen) fail_gen = g;
+		pthread_mutex_unlock(&chk_mx);
+		uint64_t one = 1; ssize_t w = write(chk_efd, &one, sizeof one); (void)w;
+	}
+	return NULL;
+}
+static void submit(bool enter) {
+	pthread_mutex_lock(&chk_mx);
+	memcpy(chk_buf, pw, sizeof pw);
+	chk_gen++;
+	if (enter) enter_gen = chk_gen;
+	pthread_cond_signal(&chk_cv);
+	pthread_mutex_unlock(&chk_mx);
+}
+static void pw_clear(void) {
+	explicit_bzero(pw, sizeof pw); pwlen = pw_chars = 0;
+	pthread_mutex_lock(&chk_mx); explicit_bzero(chk_buf, sizeof chk_buf); pthread_mutex_unlock(&chk_mx);
+}
+static void lock_key(uint32_t key) {
+	if (!xkb_st || !input_armed()) return;
+	xkb_keysym_t sym = xkb_state_key_get_one_sym(xkb_st, key + 8);
+	last_key = mono();
+	if (sym == XKB_KEY_Escape) { pw_clear(); open_target = 0; return; }
+	if (sym == XKB_KEY_BackSpace) {
+		if (pwlen) {
+			do pwlen--; while (pwlen > 0 && (pw[pwlen] & 0xC0) == 0x80);
+			explicit_bzero(pw + pwlen, sizeof pw - pwlen);
+			pw_chars--;
+			submit(false);
+		}
+		return;
+	}
+	if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { if (pwlen) submit(true); return; }
+	char u[16];
+	int n = xkb_state_key_get_utf8(xkb_st, key + 8, u, sizeof u);
+	if (n <= 0 || (unsigned char)u[0] < 0x20 || u[0] == 0x7f || pwlen + n >= (int)sizeof pw - 1) return;
+	memcpy(pw + pwlen, u, n); pwlen += n; pw_chars++;
+	explicit_bzero(u, sizeof u);
+	if (open_target < 1) { open_target = 1; if (open_start < 0) open_start = mono() - t0; }
+	submit(false); // sin Enter: se prueba con cada tecla y entra en cuanto es correcta
+}
+
 // ---------------------------------------------------------------- shaders
 static const char *VS =
 	"#version 300 es\n"
 	"void main(){ vec2 p=vec2((gl_VertexID<<1)&2, gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0.0,1.0); }\n";
 
-static const char *FS_SCENE =
-"#version 300 es\n"
-"precision highp float;\n"
-"uniform float uT,uPeriod,uSpeed,uHeartOn,uR,uTilt,uHasImg;\n"
-"uniform vec2 uOrigin,uCell,uShift,uHeart;\n"
-"uniform sampler2D uImg;\n"
-"out vec4 o;\n"
-"float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}\n"
-"float noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);\n"
-"  return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),u.x),u.y);}\n"
-"float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<4;i++){s+=a*noise(p);p=p*2.03+vec2(1.7,9.2);a*=.5;}return s/.9375;}\n"
-VESSELS_GLSL
-"mat2 rot(float a){float c=cos(a),s=sin(a);return mat2(c,-s,s,c);}\n"
-"void main(){\n"
-"  vec2 cell=floor(gl_FragCoord.xy);\n"
-"  vec2 gp=uOrigin+(cell+.5)*uCell-uShift;\n"
-"  float t=uT,ph=fract(t/uPeriod);\n"
-"  float lub=exp(-pow((ph-.05)/.045,2.)),dub=exp(-pow((ph-.30)/.04,2.)),beat=lub+.6*dub;\n"
-"  // Ondas: en cada latido la sangre sale disparada del centro del corazón (rápida por dentro) y, al\n"
-"  // llegar al borde, sigue como onda por todas las pantallas. Coordenadas globales: van sincronizadas.\n"
-"  float Dc=length(gp-uHeart);\n"
-"  float D=Dc+(fbm(gp*.0025+vec2(t*.05,0.))-.5)*70.;\n"
-"  float r0=uR*1.05, a0=.22*uPeriod;\n"
-"  float ring=0.,blood=0.;\n"
-"  for(int k=0;k<14;k++){\n"
-"    float age=(ph-.05)*uPeriod+float(k)*uPeriod;if(age<0.)continue;\n"
-"    float r=age<a0?r0*age/a0:r0+(age-a0)*uSpeed;\n"
-"    float x=D-r,w=16.+age*6.,a=1.6/(1.+age*.45);\n"
-"    ring+=a*(exp(-x*x/(w*w))+.35*exp(-pow((x+2.4*w)/(.9*w),2.)));\n"
-"    blood+=exp(-pow((Dc-r)/(uR*.12),2.))*step(age,a0*1.3);\n"
-"    float a2=age-.25*uPeriod;if(a2>0.){float r2=a2<a0?r0*a2/a0:r0+(a2-a0)*uSpeed;float x2=D-r2,w2=14.+a2*6.;ring+=.55*a*exp(-x2*x2/(w2*w2));}\n"
-"  }\n"
-"  // fondo: humo rojo que fluye y se deforma al pasar las ondas\n"
-"  vec2 dir=(gp-uHeart)/max(Dc,1.);\n"
-"  float n=fbm(gp*.004+vec2(t*.035,-t*.022)-dir*ring*.35);\n"
-"  float n2=noise(gp*.02+vec2(0.,t*.6));\n"
-"  float bg=.13*smoothstep(.5,.95,n)+.05*n2*smoothstep(.45,.8,n);\n"
-"  if(uHeartOn>.5)bg*=mix(.2,1.,smoothstep(.8*uR,1.5*uR,Dc));\n"
-"  float I=bg+.6*ring;\n"
-"  vec3 col=mix(vec3(.35,0.,.04),vec3(1.,.06,.08),smoothstep(.1,.7,I));\n"
-"  col=mix(col,vec3(1.,.38,.22),smoothstep(.75,1.3,ring)*.6);\n"
-"  if(uHeartOn>.5&&uHasImg>.5){\n"
-"    vec2 q=(gp-uHeart)/uR;\n"
-"    q/=1.+.045*lub+.025*dub;\n"
-"    q=rot(uTilt)*q;\n"
-"    vec2 uv=q*.5+.5;\n"
-"    // sombra del corazón proyectada abajo a la derecha (da sensación de que flota sobre el fondo)\n"
-"    vec2 su=uv-rot(uTilt)*vec2(.04,.05);\n"
-"    if(all(greaterThan(su,vec2(0.)))&&all(lessThan(su,vec2(1.))))I*=1.-clamp(textureLod(uImg,su,5.).r*1.8,0.,.9);\n"
-"    if(all(greaterThan(uv,vec2(0.)))&&all(lessThan(uv,vec2(1.)))){\n"
-"      float v=textureLod(uImg,uv,3.).r;\n"
-"      float glow=textureLod(uImg,uv,5.5).r;\n"
-"      if(v>.05){\n"
-"        vec3 Lt=normalize(vec3(rot(uTilt)*vec2(-.55,-.7),.6)); // luz desde arriba a la izquierda de la pantalla\n"
-"        // base: el dibujo con relieve suave (formas grandes) y contorno claro\n"
-"        float e=1./150.;\n"
-"        vec2 ex=vec2(e,0.),ey=vec2(0.,e);\n"
-"        vec2 gc=vec2(textureLod(uImg,uv+ex,6.).r-textureLod(uImg,uv-ex,6.).r,textureLod(uImg,uv+ey,6.).r-textureLod(uImg,uv-ey,6.).r);\n"
-"        vec3 nr=normalize(vec3(-gc*8.,1.));\n"
-"        float dif=max(dot(nr,Lt),0.),spec=pow(max(dot(reflect(-Lt,nr),vec3(0,0,1)),0.),14.);\n"
-"        float hv=pow(smoothstep(.05,.6,v),.8);\n"
-"        float m=textureLod(uImg,uv,4.5).r;\n"
-"        float rim=smoothstep(.12,.3,m)*(1.-smoothstep(.3,.5,m));\n"
-"        float Ih=hv*(.42+.72*dif)*(.9+.12*beat)+spec*hv*.35+rim*.35+blood*hv*.4;\n"
-"        vec3 hc=mix(vec3(.32,0.,.05),vec3(1.,.05,.08),clamp(dif*1.1,0.,1.));\n"
-"        hc=mix(hc,vec3(1.,.5,.42),clamp(spec*hv,0.,1.)*.7);\n"
-"        hc=mix(hc,vec3(1.,.42,.25),clamp(blood*hv,0.,1.)*.4);\n"
-"        // vasos trazados sobre el dibujo: vd = distancia relativa al radio, vs = recorrido desde la raíz\n"
-"        float vd=1e9,vs=0.,vbig=0.;vec2 vn=vec2(0.);\n"
-"        for(int i=0;i<NSEG;i++){\n"
-"          vec4 A=SA[i],B=SB[i];\n"
-"          vec2 pa=uv-A.xy,ba=A.zw-A.xy;\n"
-"          float h=clamp(dot(pa,ba)/dot(ba,ba),0.,1.);\n"
-"          vec2 off=pa-ba*h;float c=length(off);\n"
-"          float qn=c/(B.z*(B.w>.5?1.:1.9));\n"
-"          if(qn<vd){vd=qn;vs=mix(B.x,B.y,h);vbig=B.w;vn=off/max(c,1e-6);}\n"
-"        }\n"
-"        // sangre: un chorro en cada latido y pulsos que avanzan por el vaso\n"
-"        float pul=smoothstep(.2,1.,sin(vs*55.-t*5.));\n"
-"        float eject=exp(-pow((vs-(ph-.04)*.9)*16.,2.));\n"
-"        float fl=clamp(pul*(.55+.45*beat)+eject*1.6,0.,1.);\n"
-"        vec3 BLOOD=vec3(.5,0.,.02);\n"
-"        if(vbig<.5){\n"
-"          if(vd<1.){\n"
-"            float nz=sqrt(1.-vd*vd);\n"
-"            vec3 n=vec3(vn*vd,nz);\n"
-"            float wd=max(dot(n,Lt),0.),ws=pow(max(dot(reflect(-Lt,n),vec3(0,0,1)),0.),10.);\n"
-"            float core=1.-smoothstep(.25,.7,vd);\n"
-"            float bl=core*fl;\n"
-"            Ih=mix(.62+.4*wd+.4*ws,1.,bl);\n"
-"            hc=mix(mix(vec3(.9,.12,.12),vec3(1.,.42,.36),wd),BLOOD,bl);\n"
-"            hc=mix(hc,vec3(1.,.6,.5),ws*(1.-bl)*.7);\n"
-"          } else if(vd<2.1){\n"
-"            Ih*=.08+.92*smoothstep(1.,2.1,vd); // sombra al pie del vaso: lo levanta\n"
-"          }\n"
-"        } else if(vd<.7){\n"
-"          float bl=(1.-smoothstep(.15,.7,vd))*fl;\n"
-"          Ih=mix(Ih,1.,bl*.9);hc=mix(hc,BLOOD,bl);\n"
-"        }\n"
-"        I=Ih;col=hc;\n"
-"      } else {\n"
-"        float h=glow*(.3+.5*beat);\n"
-"        I+=h;col=mix(col,vec3(.85,.02,.07),clamp(h*2.,0.,1.));\n"
-"      }\n"
-"    }\n"
-"  }\n"
-"  I=clamp(I,0.,1.);\n"
-"  o=vec4(min(col*(.55+.65*I),vec3(1.)),I);\n"
-"}\n";
+#include "scene.h" // shaders/scene.glsl (+ vasos), generado por tools/embed.py
 
 static const char *FS_GLYPH =
 "#version 300 es\n"
@@ -375,6 +366,12 @@ static void render(struct output *o, double t, struct output *ho) {
 	glUniform2f(glGetUniformLocation(prog_scene, "uHeart"), hx, hy);
 	glUniform1f(glGetUniformLocation(prog_scene, "uTilt"), opt_tilt * M_PI / 180.0);
 	glUniform1f(glGetUniformLocation(prog_scene, "uHasImg"), has_img);
+	double e = open_val; // aceleración del desgarro
+	glUniform1f(glGetUniformLocation(prog_scene, "uOpen"), e * e * (3 - 2 * e));
+	glUniform1f(glGetUniformLocation(prog_scene, "uOpenT"), open_start < 0 ? 0 : t - open_start);
+	glUniform1f(glGetUniformLocation(prog_scene, "uLen"), pw_chars);
+	glUniform1f(glGetUniformLocation(prog_scene, "uWrong"), (mono() - t0) - wrong_at);
+	glUniform1f(glGetUniformLocation(prog_scene, "uLock"), opt_lock);
 	glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, img_tex);
 	glUniform1i(glGetUniformLocation(prog_scene, "uImg"), 0);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -399,9 +396,7 @@ static void render(struct output *o, double t, struct output *ho) {
 }
 
 // ---------------------------------------------------------------- layer surface
-static void layer_configure(void *data, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
-	struct output *o = data;
-	zwlr_layer_surface_v1_ack_configure(l, serial);
+static void setup_surface(struct output *o, uint32_t w, uint32_t h) {
 	if (!w || !h) return;
 	o->sw = w; o->sh = h;
 	if (!o->ewin) {
@@ -424,6 +419,21 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *l, uint32_
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	o->configured = true;
 }
+static void layer_configure(void *data, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
+	zwlr_layer_surface_v1_ack_configure(l, serial);
+	setup_surface(data, w, h);
+}
+static void lock_configure(void *data, struct ext_session_lock_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
+	ext_session_lock_surface_v1_ack_configure(l, serial);
+	setup_surface(data, w, h);
+}
+static const struct ext_session_lock_surface_v1_listener lock_surface_listener = { lock_configure };
+static void lock_locked(void *d, struct ext_session_lock_v1 *l) {}
+static void lock_finished(void *d, struct ext_session_lock_v1 *l) {
+	fprintf(stderr, "latido: el compositor no deja bloquear (¿otro bloqueo activo?)\n");
+	running = false;
+}
+static const struct ext_session_lock_v1_listener lock_listener = { lock_locked, lock_finished };
 static void layer_closed(void *data, struct zwlr_layer_surface_v1 *l) { running = false; }
 static const struct zwlr_layer_surface_v1_listener layer_listener = { layer_configure, layer_closed };
 
@@ -432,6 +442,7 @@ static void output_destroy(struct output *o) {
 	if (o->fbo) { glDeleteFramebuffers(1, &o->fbo); glDeleteTextures(1, &o->tex); }
 	if (o->ewin) wl_egl_window_destroy(o->ewin);
 	if (o->layer) zwlr_layer_surface_v1_destroy(o->layer);
+	if (o->lsurf) ext_session_lock_surface_v1_destroy(o->lsurf);
 	if (o->surf) wl_surface_destroy(o->surf);
 	if (o->xdg) zxdg_output_v1_destroy(o->xdg);
 	wl_output_release(o->wl);
@@ -441,6 +452,11 @@ static void output_destroy(struct output *o) {
 
 static void create_surface(struct output *o) {
 	o->surf = wl_compositor_create_surface(compositor);
+	if (opt_lock) {
+		o->lsurf = ext_session_lock_v1_get_lock_surface(session_lock, o->surf, o->wl);
+		ext_session_lock_surface_v1_add_listener(o->lsurf, &lock_surface_listener, o);
+		return;
+	}
 	o->layer = zwlr_layer_shell_v1_get_layer_surface(layer_shell, o->surf, o->wl, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "latido");
 	zwlr_layer_surface_v1_set_anchor(o->layer, 15);
 	zwlr_layer_surface_v1_set_exclusive_zone(o->layer, -1);
@@ -466,18 +482,33 @@ static void wo_desc(void *d, struct wl_output *w, const char *s) {}
 static const struct wl_output_listener wo_listener = { wo_geom, wo_mode, wo_done, wo_scale, wo_name, wo_desc };
 
 // ---------------------------------------------------------------- entrada
-static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t sz) { close(fd); }
+static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t sz) {
+	if (!opt_lock || f != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) { close(fd); return; }
+	char *map = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (map == MAP_FAILED) return;
+	if (!xkb_ctx) xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	struct xkb_keymap *km = xkb_keymap_new_from_string(xkb_ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	munmap(map, sz);
+	if (!km) return;
+	if (xkb_st) xkb_state_unref(xkb_st);
+	if (xkb_km) xkb_keymap_unref(xkb_km);
+	xkb_km = km; xkb_st = xkb_state_new(km);
+}
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) {}
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) {}
-static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state) { if (state == WL_KEYBOARD_KEY_STATE_PRESSED) quit(); }
-static void kb_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a, uint32_t b, uint32_t c, uint32_t g) {}
+static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state) {
+	if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+	if (opt_lock) lock_key(key); else quit();
+}
+static void kb_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a, uint32_t b, uint32_t c, uint32_t g) { if (xkb_st) xkb_state_update_mask(xkb_st, a, b, c, 0, 0, g); }
 static void kb_repeat(void *d, struct wl_keyboard *k, int32_t r, int32_t dl) {}
 static const struct wl_keyboard_listener kb_listener = { kb_keymap, kb_enter, kb_leave, kb_key, kb_mods, kb_repeat };
 
 static void pt_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) { wl_pointer_set_cursor(p, s, NULL, 0, 0); }
 static void pt_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) {}
 static void pt_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {}
-static void pt_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st) { if (st == WL_POINTER_BUTTON_STATE_PRESSED) quit(); }
+static void pt_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st) { if (st == WL_POINTER_BUTTON_STATE_PRESSED && !opt_lock) quit(); }
 static void pt_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {}
 static void pt_frame(void *d, struct wl_pointer *p) {}
 static void pt_asrc(void *d, struct wl_pointer *p, uint32_t s) {}
@@ -496,6 +527,7 @@ static const struct wl_seat_listener seat_listener = { seat_caps, seat_name };
 static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
 	if (!strcmp(iface, wl_compositor_interface.name)) compositor = wl_registry_bind(r, name, &wl_compositor_interface, 4);
 	else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) layer_shell = wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, ver < 4 ? ver : 4);
+	else if (!strcmp(iface, ext_session_lock_manager_v1_interface.name)) lock_mgr = wl_registry_bind(r, name, &ext_session_lock_manager_v1_interface, 1);
 	else if (!strcmp(iface, zxdg_output_manager_v1_interface.name)) xdg_mgr = wl_registry_bind(r, name, &zxdg_output_manager_v1_interface, ver < 3 ? ver : 3);
 	else if (!strcmp(iface, wl_seat_interface.name) && !seat) { seat = wl_registry_bind(r, name, &wl_seat_interface, ver < 5 ? ver : 5); wl_seat_add_listener(seat, &seat_listener, NULL); }
 	else if (!strcmp(iface, wl_output_interface.name)) {
@@ -550,6 +582,13 @@ static const char *CONF_TEMPLATE =
 "\n"
 "# Programas que se abren a través de Steam pero NO son un juego.\n"
 "no_son_juegos = glasslauncher\n"
+"\n"
+"# --- Contraseña ----------------------------------------------------------------\n"
+"\n"
+"# true = para quitarlo hay que escribir la contraseña de tu usuario (bloquea la sesión de verdad).\n"
+"# Al tocar una tecla el corazón se abre y esa tecla ya cuenta; entra solo en cuanto la\n"
+"# contraseña es correcta, sin Enter. Escape borra lo escrito. false = se quita con cualquier tecla o clic.\n"
+"pedir_contrasena = false\n"
 "\n"
 "# --- Cómo se ve ------------------------------------------------------------------\n"
 "\n"
@@ -609,6 +648,7 @@ static void load_config(void) {
 		else if (!strcmp(k, "respetar_juegos")) opt_games = yes(v);
 		else if (!strcmp(k, "respetar_pantalla_completa")) opt_fullscreen = yes(v);
 		else if (!strcmp(k, "vigilar_mandos")) opt_pads = yes(v);
+		else if (!strcmp(k, "pedir_contrasena") || !strcmp(k, "pedir_contraseña")) opt_lock = yes(v);
 		else if (!strcmp(k, "juegos")) snprintf(opt_gamelist, sizeof opt_gamelist, "%s", v);
 		else if (!strcmp(k, "no_son_juegos")) snprintf(opt_ignore, sizeof opt_ignore, "%s", v);
 		else if (!strcmp(k, "monitor_corazon") && *v && si < 16) opt_heart = strcpy(store[si++], v);
@@ -758,7 +798,7 @@ static int daemon_main(void) {
 			while (read(pads[i], &ev, sizeof ev) == sizeof ev) if (!(ev.type & 0x80)) real = true; // 0x80 = estado inicial
 			if (!real) continue;
 			last_pad = mono();
-			if (child) kill(child, SIGTERM); // un botón del mando quita el salvapantallas
+			if (child && !opt_lock) kill(child, SIGTERM); // un botón del mando quita el salvapantallas (sin contraseña)
 		}
 		if (pf[1].revents & POLLIN) {
 			uint64_t x; if (read(tfd, &x, sizeof x) < 0) {}
@@ -790,7 +830,7 @@ static int daemon_main(void) {
 
 static void usage(void) {
 	puts("latido --daemon   (vigilante: salta tras los minutos de inactividad de latido.conf)");
-	puts("latido [--heart SALIDA] [--fps N] [--bpm N] [--speed PX/S] [--font PATRÓN|RUTA] [--font-size PX] [--image PNG] [--tilt GRADOS] [--timeout S]");
+	puts("latido [--lock|--no-lock] [--heart SALIDA] [--fps N] [--bpm N] [--speed PX/S] [--font PATRÓN|RUTA] [--font-size PX] [--image PNG] [--tilt GRADOS] [--timeout S]");
 	exit(0);
 }
 
@@ -801,6 +841,8 @@ int main(int argc, char **argv) {
 		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
 		if (!strcmp(a, "-h") || !strcmp(a, "--help")) usage();
 		else if (!strcmp(a, "--daemon")) { daemon = true; continue; }
+		else if (!strcmp(a, "--lock")) { opt_lock = true; continue; }
+		else if (!strcmp(a, "--no-lock")) { opt_lock = false; continue; }
 		else if (!v) usage();
 		else if (!strcmp(a, "--heart")) opt_heart = v;
 		else if (!strcmp(a, "--fps")) opt_fps = atof(v);
@@ -816,6 +858,15 @@ int main(int argc, char **argv) {
 	}
 
 	if (daemon) return daemon_main();
+	test_type = getenv("LATIDO_TEST_TYPE");
+	signal(SIGCHLD, SIG_DFL); // el vigilante lo ignora y se hereda; aquí hace falta esperar a unix_chkpwd
+	if (opt_lock) {
+		struct passwd *pwd = getpwuid(getuid());
+		if (!pwd) { fprintf(stderr, "latido: no sé quién es el usuario\n"); return 1; }
+		snprintf(user_name, sizeof user_name, "%s", pwd->pw_name);
+		chk_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+		pthread_t th; pthread_create(&th, NULL, checker, NULL); pthread_detach(th);
+	}
 	// una sola instancia
 	const char *rt = getenv("XDG_RUNTIME_DIR");
 	char lockp[512]; snprintf(lockp, sizeof lockp, "%s/latido.lock", rt ? rt : "/tmp");
@@ -852,6 +903,11 @@ int main(int argc, char **argv) {
 	build_atlas();
 	load_image();
 
+	if (opt_lock) {
+		if (!lock_mgr) { fprintf(stderr, "latido: el compositor no permite bloquear la sesión\n"); return 1; }
+		session_lock = ext_session_lock_manager_v1_lock(lock_mgr);
+		ext_session_lock_v1_add_listener(session_lock, &lock_listener, NULL);
+	}
 	wl_list_for_each(o, &outputs, link) create_surface(o);
 	started = true;
 	wl_display_roundtrip(dpy);
@@ -864,18 +920,41 @@ int main(int argc, char **argv) {
 	while (running) {
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		wl_display_flush(dpy);
-		struct pollfd pf[2] = { { wl_display_get_fd(dpy), POLLIN, 0 }, { tfd, POLLIN, 0 } };
-		if (poll(pf, 2, -1) < 0 && errno != EINTR) { wl_display_cancel_read(dpy); break; }
+		struct pollfd pf[3] = { { wl_display_get_fd(dpy), POLLIN, 0 }, { tfd, POLLIN, 0 }, { chk_efd, POLLIN, 0 } };
+		if (poll(pf, 3, -1) < 0 && errno != EINTR) { wl_display_cancel_read(dpy); break; }
 		if (pf[0].revents & POLLIN) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		if (pf[0].revents & (POLLERR | POLLHUP)) break;
 		if (wl_display_dispatch_pending(dpy) < 0) break;
+		if (pf[2].revents & POLLIN) {
+			uint64_t x; if (read(chk_efd, &x, sizeof x) < 0) {}
+			if (chk_ok) { unlock_ok = true; break; }
+			if (fail_gen && fail_gen == enter_gen) { fail_gen = 0; wrong_at = mono() - t0; pw_clear(); }
+		}
 		if (pf[1].revents & POLLIN) {
 			uint64_t exp; if (read(tfd, &exp, sizeof exp) < 0) {}
+			double prev = now_t;
 			now_t = mono() - t0;
-			if (opt_timeout > 0 && now_t > opt_timeout) break;
+			if (opt_timeout > 0 && now_t > opt_timeout) { unlock_ok = true; break; }
+			if (opt_lock) {
+				double dt = now_t - prev;
+				if (test_type && now_t > 1.2 && (size_t)pw_chars < strlen(test_type) && now_t - 1.2 > pw_chars * 0.22) {
+					pw[pwlen++] = test_type[pw_chars++]; // solo para pruebas (LATIDO_TEST_TYPE)
+					if (open_target < 1) { open_target = 1; open_start = now_t; }
+					last_key = mono();
+				}
+				if (open_target > 0 && mono() - last_key > 25) { pw_clear(); open_target = 0; } // olvidado a medias
+				if (open_val < open_target) open_val = fmin(open_target, open_val + dt / 1.7);
+				else if (open_val > open_target) open_val = fmax(open_target, open_val - dt / 0.9);
+				if (open_val == 0 && open_target == 0) open_start = -1;
+			}
 			struct output *ho = heart_output();
 			wl_list_for_each(o, &outputs, link) render(o, now_t, ho);
 		}
+	}
+	pw_clear();
+	if (session_lock && unlock_ok) { // solo se desbloquea con la contraseña buena
+		ext_session_lock_v1_unlock_and_destroy(session_lock);
+		wl_display_roundtrip(dpy);
 	}
 	return 0; // el compositor limpia las superficies al cerrar la conexión
 }

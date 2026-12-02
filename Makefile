@@ -1,15 +1,15 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter
-PKGS     = wayland-client wayland-egl egl glesv2 freetype2 fontconfig libpng
+PKGS     = wayland-client wayland-egl egl glesv2 freetype2 fontconfig libpng xkbcommon
 CFLAGS  += $(shell pkg-config --cflags $(PKGS)) -Ibuild
-LDLIBS   = $(shell pkg-config --libs $(PKGS)) -lm
+LDLIBS   = $(shell pkg-config --libs $(PKGS)) -lm -lpthread
 PREFIX  ?= $(HOME)/.local
 
-PROTOS   = wlr-layer-shell-unstable-v1 xdg-output-unstable-v1 xdg-shell ext-idle-notify-v1
+PROTOS   = wlr-layer-shell-unstable-v1 xdg-output-unstable-v1 xdg-shell ext-idle-notify-v1 ext-session-lock-v1
 PSRC     = $(PROTOS:%=build/%-protocol.c)
 PHDR     = $(PROTOS:%=build/%-client-protocol.h)
 
-latido: latido.c build/vessels.h $(PSRC) $(PHDR)
+latido: latido.c build/scene.h $(PSRC) $(PHDR)
 	$(CC) $(CFLAGS) -o $@ latido.c $(PSRC) $(LDLIBS)
 
 build/%-protocol.c: protocol/%.xml
@@ -20,9 +20,9 @@ build/%-client-protocol.h: protocol/%.xml
 	@mkdir -p build
 	wayland-scanner client-header $< $@
 
-build/vessels.h: tools/vessels.py
+build/scene.h: shaders/scene.glsl tools/vessels.py tools/embed.py
 	@mkdir -p build
-	python3 tools/vessels.py | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$$/\\n"/' | { echo "#define VESSELS_GLSL \\"; sed 's/$$/ \\/'; echo; } > $@
+	python3 tools/embed.py > $@
 
 install: latido
 	install -Dm755 latido $(PREFIX)/bin/latido
