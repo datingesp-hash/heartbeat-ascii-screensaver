@@ -555,64 +555,64 @@ static char opt_ignore[512] = "glasslauncher";
 static char conf_path[512];
 
 static const char *CONF_TEMPLATE =
-"# Ajustes de latido, el salvapantallas del corazón.\n"
-"# Cambia lo que hay después del \"=\" y guarda: se aplica la próxima vez que salte\n"
-"# (el tiempo de espera, al momento). Una línea que empieza por # es solo un comentario.\n"
+"# latido settings (the beating-heart screensaver).\n"
+"# Change the value after \"=\" and save. It applies the next time the screensaver starts\n"
+"# (the idle time applies right away). Lines starting with # are comments.\n"
 "\n"
-"# --- Cuándo salta solo ----------------------------------------------------------\n"
+"# --- When it starts by itself -----------------------------------------------------\n"
 "\n"
-"# Minutos sin tocar ratón, teclado ni mando. 0 = nunca salta solo (solo con Win+L).\n"
-"minutos = 20\n"
+"# Minutes without touching mouse, keyboard or gamepad. 0 = never by itself (only Super+L).\n"
+"minutes = 20\n"
 "\n"
-"# No saltar mientras suena música o un vídeo (cualquier reproductor o el navegador).\n"
-"respetar_reproduccion = si\n"
+"# Don't start while music or a video is playing (any player or the browser).\n"
+"respect_media = true\n"
 "\n"
-"# No saltar con un juego abierto (los de Steam y los de la lista de abajo).\n"
-"respetar_juegos = si\n"
+"# Don't start while a game is running (Steam games and the list below).\n"
+"respect_games = true\n"
 "\n"
-"# No saltar si hay una ventana a pantalla completa.\n"
-"respetar_pantalla_completa = si\n"
+"# Don't start while a window is fullscreen.\n"
+"respect_fullscreen = true\n"
 "\n"
-"# Contar los mandos como actividad (jugar solo con el mando no lo hace saltar)\n"
-"# y quitar el salvapantallas al pulsar un botón del mando.\n"
-"vigilar_mandos = si\n"
+"# Count gamepads as activity (playing with only a gamepad won't start it),\n"
+"# and close the screensaver when a gamepad button is pressed (only without password).\n"
+"watch_gamepads = true\n"
 "\n"
-"# Programas que cuentan como juego, separados por comas.\n"
-"juegos = gamescope, eden, ryujinx, rpcs3, pcsx2, dolphin-emu, retroarch, cemu, shadps4\n"
+"# Programs that count as games, comma separated.\n"
+"games = gamescope, eden, ryujinx, rpcs3, pcsx2, dolphin-emu, retroarch, cemu, shadps4\n"
 "\n"
-"# Programas que se abren a través de Steam pero NO son un juego.\n"
-"no_son_juegos = glasslauncher\n"
+"# Programs launched through Steam that are NOT games.\n"
+"not_games = glasslauncher\n"
 "\n"
-"# --- Contraseña ----------------------------------------------------------------\n"
+"# --- Password ---------------------------------------------------------------------\n"
 "\n"
-"# true = para quitarlo hay que escribir la contraseña de tu usuario (bloquea la sesión de verdad).\n"
-"# Al tocar una tecla el corazón se abre y esa tecla ya cuenta; entra solo en cuanto la\n"
-"# contraseña es correcta, sin Enter. Escape borra lo escrito. false = se quita con cualquier tecla o clic.\n"
-"pedir_contrasena = false\n"
+"# true = your user password is needed to close it (a real session lock).\n"
+"# The first key tears the heart open and already counts; it unlocks as soon as the\n"
+"# password is right, no Enter needed. Escape clears. false = any key or click closes it.\n"
+"require_password = false\n"
 "\n"
-"# --- Cómo se ve ------------------------------------------------------------------\n"
+"# --- Look -------------------------------------------------------------------------\n"
 "\n"
-"# Monitor donde late el corazón (en los demás solo van las ondas).\n"
-"monitor_corazon = DP-2\n"
+"# Monitor where the heart beats (the others only show the waves).\n"
+"heart_monitor = DP-2\n"
 "\n"
-"# Latidos por minuto.\n"
-"latidos = 66\n"
+"# Beats per minute.\n"
+"bpm = 66\n"
 "\n"
-"# Velocidad de las ondas (píxeles por segundo).\n"
-"velocidad_ondas = 650\n"
+"# Wave speed (pixels per second).\n"
+"wave_speed = 650\n"
 "\n"
-"# Inclinación del corazón en grados (positivo = hacia la derecha, 0 = recto).\n"
-"inclinacion = 20\n"
+"# Heart tilt in degrees (positive = leaning right, 0 = upright).\n"
+"tilt = 20\n"
 "\n"
-"# Tamaño de las letras en píxeles (más pequeño = más detalle).\n"
-"tamano_letra = 10\n"
+"# Character size in pixels (smaller = more detail).\n"
+"font_size = 10\n"
 "\n"
-"# Imágenes por segundo (30 gasta la mitad; 60 va más suave).\n"
+"# Frames per second (30 uses half the power; 60 is smoother).\n"
 "fps = 60\n"
 "\n"
-"# Imagen del corazón (dibujo rojo sobre negro). Vacío = la de siempre.\n"
-"# Los vasos con sangre están trazados para la imagen original.\n"
-"imagen =\n";
+"# Heart image (red drawing on black). Empty = the bundled one.\n"
+"# The blood vessels are traced for the bundled image.\n"
+"image =\n";
 
 static char *trim(char *s) {
 	while (*s == ' ' || *s == '\t') s++;
@@ -621,6 +621,42 @@ static char *trim(char *s) {
 	return s;
 }
 static bool yes(const char *v) { return !strcasecmp(v, "si") || !strcasecmp(v, "sí") || !strcasecmp(v, "yes") || !strcmp(v, "1") || !strcasecmp(v, "true"); }
+
+// Reescribe latido.conf en inglés con los valores actuales (para los .conf antiguos en castellano).
+static void write_config(void) {
+	char bak[600]; snprintf(bak, sizeof bak, "%s.es.bak", conf_path);
+	rename(conf_path, bak);
+	FILE *w = fopen(conf_path, "w");
+	if (!w) return;
+	const char *p = CONF_TEMPLATE;
+	while (*p) {
+		const char *e = strchr(p, '\n'); size_t n = e ? (size_t)(e - p) : strlen(p);
+		char line[600]; snprintf(line, sizeof line, "%.*s", (int)n, p);
+		char key[64] = "";
+		if (line[0] != '#' && strchr(line, '=')) sscanf(line, "%63[a-z_]", key);
+		#define B(x) ((x) ? "true" : "false")
+		if (!strcmp(key, "minutes")) fprintf(w, "minutes = %g\n", opt_minutes);
+		else if (!strcmp(key, "respect_media")) fprintf(w, "respect_media = %s\n", B(opt_media));
+		else if (!strcmp(key, "respect_games")) fprintf(w, "respect_games = %s\n", B(opt_games));
+		else if (!strcmp(key, "respect_fullscreen")) fprintf(w, "respect_fullscreen = %s\n", B(opt_fullscreen));
+		else if (!strcmp(key, "watch_gamepads")) fprintf(w, "watch_gamepads = %s\n", B(opt_pads));
+		else if (!strcmp(key, "games")) fprintf(w, "games = %s\n", opt_gamelist);
+		else if (!strcmp(key, "not_games")) fprintf(w, "not_games = %s\n", opt_ignore);
+		else if (!strcmp(key, "require_password")) fprintf(w, "require_password = %s\n", B(opt_lock));
+		else if (!strcmp(key, "heart_monitor")) fprintf(w, "heart_monitor = %s\n", opt_heart);
+		else if (!strcmp(key, "bpm")) fprintf(w, "bpm = %g\n", opt_bpm);
+		else if (!strcmp(key, "wave_speed")) fprintf(w, "wave_speed = %g\n", opt_speed);
+		else if (!strcmp(key, "tilt")) fprintf(w, "tilt = %g\n", opt_tilt);
+		else if (!strcmp(key, "font_size")) fprintf(w, "font_size = %d\n", opt_font_px);
+		else if (!strcmp(key, "fps")) fprintf(w, "fps = %g\n", opt_fps);
+		else if (!strcmp(key, "image")) fprintf(w, "image =%s%s\n", opt_image ? " " : "", opt_image ? opt_image : "");
+		else fprintf(w, "%s\n", line);
+		#undef B
+		if (!e) break;
+		p = e + 1;
+	}
+	fclose(w);
+}
 
 static void load_config(void) {
 	const char *xc = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
@@ -636,30 +672,33 @@ static void load_config(void) {
 	}
 	static char store[16][512]; int si = 0; // valores de texto que deben vivir
 	char line[1024];
+	bool spanish = false;
 	while (fgets(line, sizeof line, f)) {
 		char *l = trim(line);
+		if (!strncmp(l, "minutos", 7)) spanish = true;
 		if (!*l || *l == '#') continue;
 		char *eq = strchr(l, '=');
 		if (!eq) continue;
 		*eq = 0;
 		char *k = trim(l), *v = trim(eq + 1);
-		if (!strcmp(k, "minutos")) opt_minutes = atof(v);
-		else if (!strcmp(k, "respetar_reproduccion")) opt_media = yes(v);
-		else if (!strcmp(k, "respetar_juegos")) opt_games = yes(v);
-		else if (!strcmp(k, "respetar_pantalla_completa")) opt_fullscreen = yes(v);
-		else if (!strcmp(k, "vigilar_mandos")) opt_pads = yes(v);
-		else if (!strcmp(k, "pedir_contrasena") || !strcmp(k, "pedir_contraseña")) opt_lock = yes(v);
-		else if (!strcmp(k, "juegos")) snprintf(opt_gamelist, sizeof opt_gamelist, "%s", v);
-		else if (!strcmp(k, "no_son_juegos")) snprintf(opt_ignore, sizeof opt_ignore, "%s", v);
-		else if (!strcmp(k, "monitor_corazon") && *v && si < 16) opt_heart = strcpy(store[si++], v);
-		else if (!strcmp(k, "latidos") && atof(v) > 0) opt_bpm = atof(v);
-		else if (!strcmp(k, "velocidad_ondas") && atof(v) > 0) opt_speed = atof(v);
-		else if (!strcmp(k, "inclinacion")) opt_tilt = atof(v);
-		else if (!strcmp(k, "tamano_letra") && atoi(v) >= 6) opt_font_px = atoi(v);
+		if ((!strcmp(k, "minutes") || !strcmp(k, "minutos"))) opt_minutes = atof(v);
+		else if ((!strcmp(k, "respect_media") || !strcmp(k, "respetar_reproduccion"))) opt_media = yes(v);
+		else if ((!strcmp(k, "respect_games") || !strcmp(k, "respetar_juegos"))) opt_games = yes(v);
+		else if ((!strcmp(k, "respect_fullscreen") || !strcmp(k, "respetar_pantalla_completa"))) opt_fullscreen = yes(v);
+		else if ((!strcmp(k, "watch_gamepads") || !strcmp(k, "vigilar_mandos"))) opt_pads = yes(v);
+		else if (!strcmp(k, "require_password") || !strcmp(k, "pedir_contrasena") || !strcmp(k, "pedir_contraseña")) opt_lock = yes(v);
+		else if ((!strcmp(k, "games") || !strcmp(k, "juegos"))) snprintf(opt_gamelist, sizeof opt_gamelist, "%s", v);
+		else if ((!strcmp(k, "not_games") || !strcmp(k, "no_son_juegos"))) snprintf(opt_ignore, sizeof opt_ignore, "%s", v);
+		else if ((!strcmp(k, "heart_monitor") || !strcmp(k, "monitor_corazon")) && *v && si < 16) opt_heart = strcpy(store[si++], v);
+		else if ((!strcmp(k, "bpm") || !strcmp(k, "latidos")) && atof(v) > 0) opt_bpm = atof(v);
+		else if ((!strcmp(k, "wave_speed") || !strcmp(k, "velocidad_ondas")) && atof(v) > 0) opt_speed = atof(v);
+		else if ((!strcmp(k, "tilt") || !strcmp(k, "inclinacion"))) opt_tilt = atof(v);
+		else if ((!strcmp(k, "font_size") || !strcmp(k, "tamano_letra")) && atoi(v) >= 6) opt_font_px = atoi(v);
 		else if (!strcmp(k, "fps") && atof(v) >= 10) opt_fps = atof(v);
-		else if (!strcmp(k, "imagen") && *v && si < 16) opt_image = strcpy(store[si++], v);
+		else if ((!strcmp(k, "image") || !strcmp(k, "imagen")) && *v && si < 16) opt_image = strcpy(store[si++], v);
 	}
 	fclose(f);
+	if (spanish) write_config(); // .conf antiguo en castellano → en inglés, con los mismos valores
 }
 
 // ---------------------------------------------------------------- vigilante (latido --daemon)
