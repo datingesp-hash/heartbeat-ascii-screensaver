@@ -4,7 +4,7 @@ uniform float uT,uPeriod,uSpeed,uHeartOn,uR,uTilt,uHasImg,uVes;
 uniform float uOpen,uOpenT,uLen,uWrong,uLock; // desgarro (0..1), segundos desde que empezó, caracteres, segundos desde el fallo, modo contraseña
 uniform vec2 uOrigin,uCell,uShift,uHeart;
 uniform sampler2D uImg;
-uniform float uClock,uClkH,uClkF,uClkBack;uniform vec2 uClkO,uClkW;uniform vec3 uClkS;uniform vec4 uClkC[5];uniform vec3 uDrip[15];
+uniform float uFloor,uClock,uClkH,uClkF,uClkBack,uClkPrev;uniform vec2 uClkO,uClkW;uniform vec3 uClkS;uniform vec4 uClkC[5];uniform vec3 uDrip[15];
 uniform sampler2D uClk;
 out vec4 o;
 float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
@@ -106,18 +106,53 @@ void falling(vec2 q,vec2 c,float v,float r,inout float I,inout vec3 col){
   float tl=min(v*.05,.05);                                   // estela fina detrás
   if(abs(q.x-c.x)<r*.3&&q.y<c.y&&q.y>c.y-r*el-tl){I=max(I,.7);col=BL;}
 }
-void drop(vec2 q,vec2 p0,float seed,float t,inout float I,inout vec3 col){
+// Gota que llega al suelo (borde de abajo del monitor): se aplasta temblando, salpica y deja un charco
+// que se extiende y se seca antes de que acabe su ciclo. U = unidades por uR, cel = celda en esas unidades.
+void splat(vec2 q,float x,float F,float ts,float rem,float r,vec2 hn,float U,vec2 cel,inout float I,inout vec3 col){
+  float g=1.3*U;
+  if(ts<.45)for(int i=0;i<4;i++){                             // salpicadura
+    float a=(float(i)-1.5)*.62+(hash(hn+float(i)*.37)-.5)*.4;
+    vec2 v=vec2(sin(a),-cos(a))*U*(.3+.25*hash(hn+float(i)+.5));
+    vec2 pp=vec2(x,F)+v*ts+vec2(0.,.5*g*ts*ts-r*.3);
+    if(pp.y<F)blob(q,pp,vec2(max(r*.3,cel.x*.8)),I,col);
+  }
+  rem=max(rem,.8);
+  float dry=1.-smoothstep(rem*.45,rem*.97,ts);                // se seca antes de que vuelva a gotear
+  if(dry<.05)return;
+  vec3 pc=mix(BL,vec3(.3,0.,.02),1.-dry);
+  if(ts<.07){                                                 // el golpe: se aplasta
+    float k=ts/.07;
+    blob(q,vec2(x,F-cel.y-r*mix(1.,.5,k)),vec2(r*mix(1.,1.8,k),r*mix(1.,.5,k)),I,col);
+    return;
+  }
+  // charco: una sola línea de texto pegada al fondo que se extiende hacia los lados
+  if(q.y<F-cel.y*1.5||q.y>=F-cel.y*.5)return;
+  float sp=ts-.07,wob=sin(sp*20.)*exp(-sp*5.);
+  float rx=max(r*(1.6+3.2*sqrt(min(sp,1.8)))*(1.+.1*wob),cel.x*1.5);
+  rx*=1.+.22*(noise(vec2(sign(q.x-x)*3.+hn.x,hn.y))-.5);       // no se abre igual a cada lado
+  float dx=abs(q.x-x)/rx;
+  if(dx<1.){I=max(I,mix(.95,.45,dx*dx)*dry+.05);col=pc;}       // más fino en los bordes
+}
+// fm = modo suelo: solo dibuja (en I2/C2) los charcos; si no, todo menos los charcos.
+void dropCore(vec2 q,vec2 p0,float seed,float t,bool fm,inout float I,inout vec3 col,inout float I2,inout vec3 C2){
   const float g=1.3;
   bool over=gBox&&abs(p0.x)<gBoxX+.02&&p0.y<gBoxTop-.03;
-  float P=(over?8.:3.2)+3.*hash(vec2(seed,1.));
+  float P0=(over?8.:3.2)+3.*hash(vec2(seed,1.)),qF=(uFloor-uHeart.y)/gPx;
+  float P=P0+sqrt(2.*max(qF-(over?-gBoxTop:p0.y),0.)/g)+(over?1.5:2.5); // le da tiempo a caer y encharcar
   float off=hash(vec2(seed,2.));
   float n=floor(t/P+off),tau=fract(t/P+off)*P;
   vec2 hn=vec2(seed*1.7,n);
   if(hash(hn+.31)<.22)return;                                // este ciclo no gotea
   float r=.009+.008*hash(hn+.52);
   vec2 s0=p0+vec2((hash(hn+.73)-.5)*.05,0.);
-  tau-=hash(hn+.94)*(over?1.2:P*.45);                        // espera al azar
+  float wait=hash(hn+.94)*(over?1.2:P0*.45);                 // espera al azar
+  tau-=wait;
   if(tau<0.)return;
+  // solo gotas que empezaron con el desgarro abierto (y, cerrado ya, las que cayeron antes de cerrarse)
+  float tOpen=uOpenT>0.?t-uOpenT:(uClkPrev>0.?t-uClkBack-uClkPrev:1e9),tClose=uOpenT>0.?1e9:t-uClkBack;
+  float ds=t-tau;
+  if(ds<tOpen||ds>tClose)return;
+  float tauEnd=P-wait;
   float tg=.45+.8*hash(hn+1.3);
   if(tau<tg){                                                // 1) se hincha colgando de la tira
     float k=tau/tg,rr=r*mix(.3,1.,k*k);
@@ -129,7 +164,13 @@ void drop(vec2 q,vec2 p0,float seed,float t,inout float I,inout vec3 col){
   float tf=tau-tg;
   bool hit=gBox&&abs(s0.x)<gBoxX&&s0.y<gBoxTop-r;
   float th=hit?sqrt(2.*max(gBoxTop-r*1.5-s0.y,0.)/g):1e9;
-  if(tf<th){falling(q,s0+vec2(0.,r*1.1+.5*g*tf*tf),g*tf,r,I,col);return;}  // 2) cae
+  if(!hit){                                                   // 2) cae hasta el suelo y hace charco
+    float y0=s0.y+r*1.1,thF=sqrt(2.*max(qF-r-y0,0.)/g);
+    if(tf<thF)falling(q,s0+vec2(0.,r*1.1+.5*g*tf*tf),g*tf,r,I,col);
+    else if(fm)splat(q,s0.x,qF,tf-thF,tauEnd-tg-thF,r,hn,1.,uCell/gPx,I2,C2);
+    return;
+  }
+  if(tf<th){falling(q,s0+vec2(0.,r*1.1+.5*g*tf*tf),g*tf,r,I,col);return;}  // 2) cae sobre la caja
   float ts=tf-th,dir=s0.x>=0.?1.:-1.;
   vec2 imp=vec2(s0.x,gBoxTop);
   if(ts<.4)for(int i=0;i<4;i++){                             // 3) salpicadura
@@ -160,8 +201,9 @@ void drop(vec2 q,vec2 p0,float seed,float t,inout float I,inout vec3 col){
     if(abs(q.x-sx)<r*.4&&q.y>-gBoxTop&&q.y<c.y){I=max(I,.8);col=BL;}
   } else {                                                    // 7) se suelta y cae
     xe=dir*gBoxX;ye=-gBoxTop;
-    float tt=ts-tsl-tsd-hang;
-    falling(q,vec2(sx,-gBoxTop+r*1.9+.5*g*tt*tt),g*tt,r,I,col);
+    float tt=ts-tsl-tsd-hang,y0=-gBoxTop+r*1.9,thF=sqrt(2.*max(qF-r-y0,0.)/g);
+    if(tt<thF)falling(q,vec2(sx,y0+.5*g*tt*tt),g*tt,r,I,col);
+    else if(fm)splat(q,sx,qF,tt-thF,tauEnd-tg-th-tsl-tsd-hang-thF,r,hn,1.,uCell/gPx,I2,C2); // y hace charco abajo
   }
   // rastro: fila de celdas encima de la caja y columna del lateral; se seca con el tiempo
   float fade=1.-smoothstep(2.5,P*.8,ts);
@@ -175,6 +217,10 @@ void drop(vec2 q,vec2 p0,float seed,float t,inout float I,inout vec3 col){
       I=max(I,thin*fade+.08);col=BL;
     }
   }
+}
+void drop(vec2 q,vec2 p0,float seed,float t,inout float I,inout vec3 col){
+  float dI=0.;vec3 dC=vec3(0.);
+  dropCore(q,p0,seed,t,false,I,col,dI,dC);
 }
 // colgajo que cuelga de E con largo L, balanceándose
 bool flap(vec2 q,vec2 E,float L,float w,float lean,float ph0,float t,inout float I,inout vec3 col){
@@ -202,15 +248,19 @@ float clkField(vec2 p,float lod){
 }
 void cdrop(vec2 q,vec2 s,float seed,float t,inout float I,inout vec3 col){
   float H=uClkH;
-  float P=6.+6.*hash(vec2(seed,4.1));
+  float P0=6.+6.*hash(vec2(seed,4.1)),P=P0+sqrt(2.*max(uClkF-s.y,0.)/(uR*1.3))+2.5; // tiempo para caer y encharcar
   float off=hash(vec2(seed,5.3));
   float n=floor(t/P+off),tau=fract(t/P+off)*P;
   vec2 hn=vec2(seed*2.3+.7,n);
   if(hash(hn+.31)<.35)return;                                 // este ciclo no gotea
   float r=max(H*(.05+.03*hash(hn+.52)),uCell.x*2.);
   if(abs(q.x-s.x)>(q.y>uClkF-uR*.35?uR*.45:r*2.5)||q.y<s.y-r)return; // en el suelo la salpicadura se abre
-  tau-=hash(hn+.94)*P*.35;if(tau<0.)return;
-  float tg=1.2+1.8*hash(hn+1.3);
+  float wait=hash(hn+.94)*P0*.35;tau-=wait;if(tau<0.)return;
+  float ds=t-tau;
+  if(ds<max(0.,t-uClkBack+1.2))return;                        // solo gotas nacidas con el reloj ya entero
+  float tm0=uOpenT>0.?t-uOpenT:1e9;                           // cuándo empezó a derretirse el reloj
+  if(ds>tm0)return;                                           // derretido: ya no nacen gotas
+  float tg=min(1.2+1.8*hash(hn+1.3),tm0-ds);                  // y la que colgaba se suelta
   vec2 s0=s-vec2(0.,r*.15);
   if(tau<tg){                                                 // se hincha colgando de la cifra
     float k=tau/tg,rr=r*mix(.45,1.,k*k);
@@ -230,21 +280,7 @@ void cdrop(vec2 q,vec2 s,float seed,float t,inout float I,inout vec3 col){
     if(abs(q.x-c.x)<r*.3&&q.y<c.y&&q.y>c.y-r*el-tl){I=max(I,.7);col=BL;}
     return;
   }
-  float ts=tf-th,F=uClkF;                                     // en el suelo
-  if(ts<.45)for(int i=0;i<4;i++){                             // salpicadura
-    float a=(float(i)-1.5)*.62+(hash(hn+float(i)*.37)-.5)*.4;
-    vec2 v=vec2(sin(a),-cos(a))*uR*(.3+.25*hash(hn+float(i)+.5));
-    vec2 pp=vec2(s0.x,F)+v*ts+vec2(0.,.5*g*ts*ts-r*.3);
-    if(pp.y<F)blob(q,pp,vec2(max(r*.3,uCell.x*.8)),I,col);
-  }
-  float k=smoothstep(0.,.12,ts);                              // se aplasta y se extiende en un charco
-  float wob=sin(ts*22.)*exp(-ts*5.);
-  float rx=r*(mix(1.,1.9,k)+1.3*sqrt(min(ts,2.))*k)*(1.+.12*wob);
-  float ry=max(r*mix(1.,.62,k),uCell.y*1.1)*(1.-.15*wob);
-  float dry=1.-smoothstep(3.,P*.85,ts);                      // se va secando
-  vec2 d=(q-vec2(s0.x,F-ry*.8))/vec2(rx,ry);
-  d.x*=1.+.25*(noise(vec2(q.x*.05,seed*7.+n))-.5);           // borde irregular
-  if(dot(d,d)<1.&&dry>.05){I=max(I,(.95-.15*(1.-dry))*dry+.05);col=mix(BL,vec3(.3,0.,.02),1.-dry);}
+  splat(q,s0.x,uClkF,tf-th,P-wait-tg-th,r,hn,uR,uCell,I,col); // en el suelo
 }
 void clockAt(vec2 gp,float t,float beat,float ring,inout float I,inout vec3 col){
   vec2 p=gp-uClkO;
@@ -291,15 +327,43 @@ void clockAt(vec2 gp,float t,float beat,float ring,inout float I,inout vec3 col)
       I=mix(I,Ic,a);col=mix(col,cc,a);
     }
   }
-  if(mt>0.){                                                  // charco abajo, a lo ancho del reloj
+  float mm=mt>0.?mt:(uClkPrev>0.?uClkPrev+uClkBack:0.);      // tiempo desde que empezó a derretirse
+  if(mm>0.){                                                  // charco abajo, a lo ancho del reloj
     float g=uR*1.3,land=sqrt(2.*max(uClkF-H,0.)/g)+.6;
-    float k=smoothstep(land,land+.8,mt),dry=1.-smoothstep(6.,14.,mt);
+    float k=smoothstep(land,land+.8,mm),dry=1.-smoothstep(6.,14.,mm);
     float ph=uCell.y*(1.2+1.3*noise(vec2(p.x*.012,7.)))*k;
     if(p.x>-H*.1&&p.x<uClkW.x+H*.1&&p.y>uClkF-ph&&p.y<uClkF&&dry>.05){I=max(I,.9*dry+.05);col=mix(BL,vec3(.3,0.,.02),1.-dry);}
-    return;                                                   // mientras está abierto, sin gotas nuevas
   }
   if(uClkBack<1.4)return;
   for(int k=0;k<15;k++)if(uDrip[k].z>.5)cdrop(p,uDrip[k].xy,float(k),t,I,col);
+}
+
+// Charcos de las gotas de las tiras, aparte de las tiras: así siguen secándose aunque el corazón se
+// cierre. Geometría del desgarro abierto del todo (que es cuando caen); mismas gotas que drop().
+void floorPools(vec2 q,float t,float bsc,inout float I,inout vec3 col){
+  float qF=(uFloor-uHeart.y)/(uR*bsc);
+  if(q.y<qF-.35)return;
+  float sG=gSep,aG=gAng,bX=gBoxX,bT=gBoxTop,bN=gNW,bP=gPx;vec2 pG=gPiv;bool bB=gBox;
+  gSep=.66;gAng=.2;gPiv=vec2(0.,1.15);gPx=uR*bsc;gBox=true;
+  gNW=floor(min(uR*.46,.66*uR*.92)/uCell.x);gBoxX=(gNW+.5)*uCell.x/gPx;gBoxTop=-2.5*uCell.y/gPx;
+  float dI=0.;vec3 dC=vec3(0.);
+  for(int k=0;k<9;k++){
+    float h1=hash(vec2(k,21.)),h2=hash(vec2(k,23.)),h3=hash(vec2(k,29.));
+    if(h3>=.45)continue;                                      // solo las tiras enteras gotean
+    float y0=-.6+float(k)*.15+h1*.06;
+    if(imgAt(vec2(crack(y0),y0),3.)<.15)continue;
+    float y1=y0+(h2-.5)*.1;
+    vec2 A=fwdL(vec2(crack(y0)-.004,y0)),B=fwdR(vec2(crack(y1)+.004,y1));
+    float th=(.04+.03*h1)*.42;
+    dropCore(q,vec2(mix(A.x,B.x,.5),mix(A.y,B.y,.5)+.255+th*.6),float(k)+h2,t,true,dI,dC,I,col);
+  }
+  for(int k=0;k<(uHasImg>.5?2:0);k++){
+    float y0=k==0?-.74:-.5,dy=k==0?.24:-.2,th=(k==0?.05:.042)*.42,sag=.215;
+    vec2 A=fwdL(vec2(crack(y0)-.004,y0)),B=fwdR(vec2(crack(y0+dy)+.004,y0+dy));
+    float sl=clamp(.5+(B.y-A.y)/(8.*sag),.1,.9);
+    dropCore(q,vec2(mix(A.x,B.x,sl),mix(A.y,B.y,sl)+sag*4.*sl*(1.-sl)+th*.6),20.+float(k),t,true,dI,dC,I,col);
+  }
+  gSep=sG;gAng=aG;gPiv=pG;gBox=bB;gBoxX=bX;gBoxTop=bT;gNW=bN;gPx=bP;
 }
 
 void main(){
@@ -331,6 +395,10 @@ void main(){
   vec3 col=mix(vec3(.35,0.,.04),vec3(1.,.06,.08),smoothstep(.1,.7,I));
   col=mix(col,vec3(1.,.38,.22),smoothstep(.75,1.3,ring)*.6);
   if(uClock>.5)clockAt(gp,t,beat,ring,I,col); // detrás del corazón
+  if(uHeartOn>.5&&uLock>.5&&uHasImg>.5){       // charcos de las tiras en el suelo
+    float b0=1.+.045*lub+.025*dub;
+    floorPools((gp-uHeart)/uR/b0,t,b0,I,col);
+  }
   if(uHeartOn>.5&&(uHasImg>.5||uLock>.5)){ // sin imagen: solo el campo de contraseña
     vec2 q=(gp-uHeart)/uR;
     q/=1.+.045*lub+.025*dub;

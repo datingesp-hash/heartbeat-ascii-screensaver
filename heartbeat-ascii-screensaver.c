@@ -68,7 +68,7 @@ static struct xkb_context *xkb_ctx;
 static struct xkb_keymap *xkb_km;
 static struct xkb_state *xkb_st;
 static char pw[256]; static int pwlen, pw_chars;
-static double open_val, open_target, open_start = -1, last_key, wrong_at = -1e9, closed_at = -1e9;
+static double open_val, open_target, open_start = -1, last_key, wrong_at = -1e9, closed_at = -1e9, melt_dur = 0;
 // comprobación en un hilo aparte con unix_chkpwd (el ayudante de PAM): ~15 ms, no bloquea la animación
 static pthread_mutex_t chk_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t chk_cv = PTHREAD_COND_INITIALIZER;
@@ -79,7 +79,7 @@ static volatile int chk_ok;
 static int chk_efd = -1;
 static char user_name[64];
 static const char *test_type;
-static double test_delay = 1.2;
+static double test_delay = 1.2, test_esc = -1;
 
 // ---------------------------------------------------------------- estado
 struct output {
@@ -489,7 +489,6 @@ static void clock_uniforms(struct output *ho, double t) {
 		}
 	}
 	glUniform1f(glGetUniformLocation(prog_scene, "uClkF"), ho->y + ho->h - oy); // suelo (borde de abajo)
-	glUniform1f(glGetUniformLocation(prog_scene, "uClkBack"), t - closed_at);  // desde que el corazón se cerró
 	glUniform2f(glGetUniformLocation(prog_scene, "uClkO"), ox, oy);
 	glUniform3f(glGetUniformLocation(prog_scene, "uClkS"), CW * sc, CH * sc, (CBASE - CINK) * sc);
 	glUniform1f(glGetUniformLocation(prog_scene, "uClkH"), H);
@@ -546,6 +545,9 @@ static void render(struct output *o, double t, struct output *ho) {
 	glUniform1f(glGetUniformLocation(prog_scene, "uLen"), pw_chars);
 	glUniform1f(glGetUniformLocation(prog_scene, "uWrong"), (mono() - t0) - wrong_at);
 	glUniform1f(glGetUniformLocation(prog_scene, "uLock"), opt_lock);
+	glUniform1f(glGetUniformLocation(prog_scene, "uClkBack"), t - closed_at);  // desde que el corazón se cerró
+	glUniform1f(glGetUniformLocation(prog_scene, "uClkPrev"), melt_dur);       // cuánto estuvo abierto
+	glUniform1f(glGetUniformLocation(prog_scene, "uFloor"), ho ? ho->y + ho->h : 1e9); // suelo: borde de abajo del monitor del corazón
 	glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, img_tex);
 	glUniform1i(glGetUniformLocation(prog_scene, "uImg"), 0);
 	clock_uniforms(o == ho ? ho : NULL, t);
@@ -1120,6 +1122,7 @@ int main(int argc, char **argv) {
 	if (daemon) return daemon_main();
 	test_type = getenv("HEARTBEAT_TEST_TYPE"); if (!test_type) test_type = getenv("LATIDO_TEST_TYPE");
 	if (getenv("HEARTBEAT_TEST_DELAY")) test_delay = atof(getenv("HEARTBEAT_TEST_DELAY"));
+	if (getenv("HEARTBEAT_TEST_ESC")) test_esc = atof(getenv("HEARTBEAT_TEST_ESC"));
 	signal(SIGCHLD, SIG_DFL); // el vigilante lo ignora y se hereda; aquí hace falta esperar a unix_chkpwd
 	if (opt_lock) {
 		struct passwd *pwd = getpwuid(getuid());
@@ -1204,10 +1207,11 @@ int main(int argc, char **argv) {
 					if (open_target < 1) { open_target = 1; open_start = now_t; }
 					last_key = mono();
 				}
+				if (test_esc > 0 && now_t > test_esc) { pw_clear(); open_target = 0; test_type = NULL; test_esc = -1; } // Esc simulado
 				if (open_target > 0 && mono() - last_key > 25) { pw_clear(); open_target = 0; } // olvidado a medias
 				if (open_val < open_target) open_val = fmin(open_target, open_val + dt / 1.7);
 				else if (open_val > open_target) open_val = fmax(open_target, open_val - dt / 0.9);
-				if (open_val == 0 && open_target == 0 && open_start >= 0) { open_start = -1; closed_at = now_t; }
+				if (open_val == 0 && open_target == 0 && open_start >= 0) { melt_dur = now_t - open_start; open_start = -1; closed_at = now_t; }
 			}
 			struct output *ho = heart_output();
 			wl_list_for_each(o, &outputs, link) render(o, now_t, ho);
