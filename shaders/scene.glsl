@@ -4,6 +4,8 @@ uniform float uT,uPeriod,uSpeed,uHeartOn,uR,uTilt,uHasImg,uVes;
 uniform float uOpen,uOpenT,uLen,uWrong,uLock; // desgarro (0..1), segundos desde que empezó, caracteres, segundos desde el fallo, modo contraseña
 uniform vec2 uOrigin,uCell,uShift,uHeart;
 uniform sampler2D uImg;
+uniform float uClock,uClkH,uClkF;uniform vec2 uClkO,uClkW;uniform vec3 uClkS;uniform vec4 uClkC[5];uniform vec3 uDrip[15];
+uniform sampler2D uClk;
 out vec4 o;
 float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
 float noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);
@@ -187,6 +189,92 @@ bool flap(vec2 q,vec2 E,float L,float w,float lean,float ph0,float t,inout float
   return true;
 }
 
+// ---- reloj: cifras altas y redondeadas (campo emborronado cortado por la mitad) con relieve,
+// sangre que baja por dentro y gotas que se forman en los puntos más bajos de cada cifra y caen.
+float clkField(vec2 p,float lod){
+  float v=0.;
+  for(int i=0;i<5;i++){
+    vec2 uv=vec2(p.x-uClkC[i].x+uClkS.x*.5,p.y+uClkS.z)/uClkS.xy;
+    if(uClkC[i].y<0.||uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.)continue;
+    v=max(v,textureLod(uClk,vec2((uClkC[i].y+uv.x)*uClkW.y,uv.y),lod).r);
+  }
+  return v;
+}
+void cdrop(vec2 q,vec2 s,float seed,float t,inout float I,inout vec3 col){
+  float H=uClkH;
+  float P=6.+6.*hash(vec2(seed,4.1));
+  float off=hash(vec2(seed,5.3));
+  float n=floor(t/P+off),tau=fract(t/P+off)*P;
+  vec2 hn=vec2(seed*2.3+.7,n);
+  if(hash(hn+.31)<.35)return;                                 // este ciclo no gotea
+  float r=max(H*(.05+.03*hash(hn+.52)),uCell.x*2.);
+  if(abs(q.x-s.x)>(q.y>uClkF-uR*.35?uR*.45:r*2.5)||q.y<s.y-r)return; // en el suelo la salpicadura se abre
+  tau-=hash(hn+.94)*P*.35;if(tau<0.)return;
+  float tg=1.2+1.8*hash(hn+1.3);
+  vec2 s0=s-vec2(0.,r*.15);
+  if(tau<tg){                                                 // se hincha colgando de la cifra
+    float k=tau/tg,rr=r*mix(.45,1.,k*k);
+    vec2 c=s0+vec2(0.,rr*.9+.3*r*k*k);
+    blob(q,c,vec2(rr*(1.-.1*k),rr*(1.+.35*k)),I,col);
+    if(abs(q.x-s0.x)<rr*.45&&q.y<c.y){I=max(I,.85);col=BL;}  // cuello
+    return;
+  }
+  float tf=tau-tg,g=uR*1.3;
+  if(tf<.35){float rr=r*.45*(1.-tf/.35);blob(q,s0+vec2(0.,rr),vec2(rr*.9,rr*1.1),I,col);} // el resto se recoge
+  float y0=s0.y+r*1.8,th=sqrt(2.*max(uClkF-r-y0,0.)/g);       // cuándo llega al suelo
+  if(tf<th){                                                  // cae acelerando y se estira
+    vec2 c=vec2(s0.x,y0+.5*g*tf*tf);
+    float v=g*tf/uR,el=1.+min(v*.55,.7);
+    blob(q,c,vec2(r/sqrt(el),r*el),I,col);
+    float tl=min(v*.05,.05)*uR;
+    if(abs(q.x-c.x)<r*.3&&q.y<c.y&&q.y>c.y-r*el-tl){I=max(I,.7);col=BL;}
+    return;
+  }
+  float ts=tf-th,F=uClkF;                                     // en el suelo
+  if(ts<.45)for(int i=0;i<4;i++){                             // salpicadura
+    float a=(float(i)-1.5)*.62+(hash(hn+float(i)*.37)-.5)*.4;
+    vec2 v=vec2(sin(a),-cos(a))*uR*(.3+.25*hash(hn+float(i)+.5));
+    vec2 pp=vec2(s0.x,F)+v*ts+vec2(0.,.5*g*ts*ts-r*.3);
+    if(pp.y<F)blob(q,pp,vec2(max(r*.3,uCell.x*.8)),I,col);
+  }
+  float k=smoothstep(0.,.12,ts);                              // se aplasta y se extiende en un charco
+  float wob=sin(ts*22.)*exp(-ts*5.);
+  float rx=r*(mix(1.,1.9,k)+1.3*sqrt(min(ts,2.))*k)*(1.+.12*wob);
+  float ry=max(r*mix(1.,.62,k),uCell.y*1.1)*(1.-.15*wob);
+  float dry=1.-smoothstep(3.,P*.85,ts);                      // se va secando
+  vec2 d=(q-vec2(s0.x,F-ry*.8))/vec2(rx,ry);
+  d.x*=1.+.25*(noise(vec2(q.x*.05,seed*7.+n))-.5);           // borde irregular
+  if(dot(d,d)<1.&&dry>.05){I=max(I,(.95-.15*(1.-dry))*dry+.05);col=mix(BL,vec3(.3,0.,.02),1.-dry);}
+}
+void clockAt(vec2 gp,float t,float beat,float ring,inout float I,inout vec3 col){
+  vec2 p=gp-uClkO;
+  vec2 wd=normalize(gp-uHeart+1e-3);
+  float H=uClkH;
+  if(p.x<-H*.4-uR*.45||p.x>uClkW.x+H*.4+uR*.45||p.y<-H*.4)return;
+  if(p.y<H*1.3){
+    float lod=max(log2(uCell.y*200./H)-1.,0.);
+    p-=wd*ring*H*.035;                                        // la onda que pasa abomba las cifras
+    float v=clkField(p,lod);
+    I*=1.-.85*smoothstep(.02,.35,v);                          // fondo oscuro alrededor: contraste
+    float a=smoothstep(.36,.64,v);
+    if(a>0.){
+      vec2 gr=vec2(clkField(p+vec2(uCell.x,0.),lod)-clkField(p-vec2(uCell.x,0.),lod),
+                   clkField(p+vec2(0.,uCell.y),lod)-clkField(p-vec2(0.,uCell.y),lod));
+      vec3 n=normalize(vec3(-gr*2.2,1.)),L=normalize(vec3(-.5,-.6,.65));
+      float dif=max(dot(n,L),0.),spec=pow(max(dot(reflect(-L,n),vec3(0,0,1)),0.),12.);
+      float fl=fbm(vec2(p.x*.035,p.y*.012-t*.35));
+      float pul=smoothstep(.3,1.,sin(p.y*.05-t*3.+fl*4.));     // sangre bajando por dentro
+      float Ic=(.42+.45*dif+.35*spec+.12*pul)*(.92+.1*beat)+.45*ring;
+      vec3 cc=mix(vec3(.4,0.,.03),vec3(1.,.07,.08),clamp(dif*1.1,0.,1.));
+      cc=mix(cc,vec3(1.,.5,.4),spec*.7);
+      cc=mix(cc,BL,pul*.35);
+      cc=mix(cc,vec3(1.,.38,.22),clamp(ring,0.,1.)*.55);       // y la ilumina
+      I=mix(I,Ic,a);col=mix(col,cc,a);
+    }
+  }
+  for(int k=0;k<15;k++)if(uDrip[k].z>.5)cdrop(p,uDrip[k].xy,float(k),t,I,col);
+}
+
 void main(){
   vec2 cell=floor(gl_FragCoord.xy);
   vec2 gp=uOrigin+(cell+.5)*uCell-uShift;
@@ -344,6 +432,7 @@ void main(){
       }
     }
   }
+  if(uClock>.5)clockAt(gp,t,beat,ring,I,col);
   I=clamp(I,0.,1.);
   o=vec4(min(col*(.55+.65*I),vec3(1.)),I);
 }

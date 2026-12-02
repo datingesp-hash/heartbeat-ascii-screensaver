@@ -48,6 +48,11 @@
 // ---------------------------------------------------------------- opciones
 static const char *opt_heart = "DP-2";
 static bool opt_vessels = true;
+static bool opt_clock = false;
+static float opt_clock_size = 20; // % de la altura del monitor
+static char opt_clock_corner[16] = "top-left";
+static int opt_clock_format = 24;
+static const char *opt_clock_font = "sans-serif:width=75:weight=black";
 static double opt_fps = 60, opt_bpm = 66, opt_speed = 650, opt_timeout = 0;
 static int opt_font_px = 10;
 static const char *opt_font = "monospace:style=Bold";
@@ -107,7 +112,7 @@ static double t0, now_t;
 static EGLDisplay edpy;
 static EGLContext ectx;
 static EGLConfig ecfg;
-static GLuint prog_scene, prog_glyph, atlas_tex, img_tex;
+static GLuint prog_scene, prog_glyph, atlas_tex, img_tex, clock_tex;
 static bool has_img;
 static int cell_w, cell_h;
 
@@ -330,6 +335,169 @@ static void load_image(void) {
 	has_img = true;
 }
 
+// ---------------------------------------------------------------- reloj
+// Cifras 0-9 y ':' en una tira de casillas CW×CH. Cada cifra se estira para que su tinta mida
+// CINK de alto y CINK/2 de ancho (más alta que ancha) y se emborrona: al cortar el campo por la
+// mitad en el shader quedan bordes suaves y esquinas redondeadas. Además se buscan los puntos más
+// bajos de cada cifra, de donde gotea la sangre.
+#define CW 176
+#define CH 288
+#define CINK 200
+#define CBASE (CH - 44)
+static float clock_drip[11][3][2]; // por cifra: hasta 3 goteos (x, y en px de casilla), x<0 = nada
+
+static char *match_font(const char *pattern) {
+	FcPattern *pat = FcNameParse((const FcChar8 *)pattern);
+	FcConfigSubstitute(NULL, pat, FcMatchPattern);
+	FcDefaultSubstitute(pat);
+	FcResult r; FcPattern *m = FcFontMatch(NULL, pat, &r);
+	char *out = NULL; FcChar8 *file;
+	if (m && FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch) out = strdup((char *)file);
+	if (m) FcPatternDestroy(m);
+	FcPatternDestroy(pat);
+	return out;
+}
+
+static void blur(float *a, int w, int h, int r) { // 3 pasadas de caja ≈ gaussiana
+	float *tmp = malloc(sizeof(float) * (size_t)(w > h ? w : h));
+	for (int pass = 0; pass < 3; pass++) {
+		for (int y = 0; y < h; y++) {
+			for (int x = 0; x < w; x++) {
+				float s = 0; int n = 0;
+				for (int k = -r; k <= r; k++) { int xx = x + k; if (xx >= 0 && xx < w) { s += a[y * w + xx]; } n++; }
+				tmp[x] = s / n;
+			}
+			memcpy(a + y * w, tmp, sizeof(float) * w);
+		}
+		for (int x = 0; x < w; x++) {
+			for (int y = 0; y < h; y++) {
+				float s = 0; int n = 0;
+				for (int k = -r; k <= r; k++) { int yy = y + k; if (yy >= 0 && yy < h) { s += a[yy * w + x]; } n++; }
+				tmp[y] = s / n;
+			}
+			for (int y = 0; y < h; y++) a[y * w + x] = tmp[y];
+		}
+	}
+	free(tmp);
+}
+
+static void build_clock(void) {
+	char *path = opt_clock_font && *opt_clock_font == '/' ? strdup(opt_clock_font) : match_font(opt_clock_font);
+	FT_Library ft; FT_Face face;
+	if (!path || FT_Init_FreeType(&ft) || FT_New_Face(ft, path, 0, &face)) { fprintf(stderr, NAME ": cannot open clock font\n"); opt_clock = false; free(path); return; }
+	// medir el 0 para escalar: tinta CINK de alto y CINK/2 de ancho
+	FT_Set_Pixel_Sizes(face, 0, 200);
+	FT_Load_Char(face, '0', FT_LOAD_RENDER);
+	float h0 = face->glyph->bitmap.rows, w0 = face->glyph->bitmap.width;
+	if (h0 < 1 || w0 < 1) { opt_clock = false; return; }
+	FT_Set_Pixel_Sizes(face, 0, (FT_UInt)(200 * CINK / h0));
+	float sx = (CINK * 0.5f) / (w0 * CINK / h0);
+	FT_Matrix mt = { (FT_Fixed)(sx * 65536), 0, 0, 0x10000 };
+	FT_Set_Transform(face, &mt, NULL);
+	int W = CW * 11;
+	float *f = calloc((size_t)W * CH, sizeof(float));
+	const char *chars = "0123456789:";
+	for (int i = 0; i < 11; i++) {
+		if (FT_Load_Char(face, chars[i], FT_LOAD_RENDER)) continue;
+		FT_Bitmap *b = &face->glyph->bitmap;
+		int ox = i * CW + (CW - (int)b->width) / 2, oy = CBASE - face->glyph->bitmap_top;
+		if (chars[i] == ':') oy = CBASE - CINK / 2 - (int)b->rows / 2; // los dos puntos, centrados en la cifra
+		for (unsigned y = 0; y < b->rows; y++)
+			for (unsigned x = 0; x < b->width; x++) {
+				int px = ox + (int)x, py = oy + (int)y;
+				if (px >= i * CW && px < (i + 1) * CW && py >= 0 && py < CH) f[py * W + px] = b->buffer[y * b->pitch + x] / 255.f;
+			}
+	}
+	FT_Done_Face(face); FT_Done_FreeType(ft); free(path);
+	blur(f, W, CH, 4);
+	// goteos: puntos más bajos (mínimos locales del perfil inferior) de cada cifra
+	for (int i = 0; i < 11; i++) {
+		int bot[CW];
+		for (int x = 0; x < CW; x++) {
+			bot[x] = -1;
+			for (int y = CH - 1; y >= 0; y--) if (f[y * W + i * CW + x] > .5f) { bot[x] = y; break; }
+		}
+		float cand[CW][2]; int nc = 0;
+		for (int x = 0; x < CW; x++) {
+			if (bot[x] < 0) continue;
+			bool peak = true;
+			for (int k = -16; k <= 16 && peak; k++) { int xx = x + k; if (xx >= 0 && xx < CW && bot[xx] > bot[x]) peak = false; }
+			if (!peak) continue;
+			int x1 = x; while (x1 + 1 < CW && bot[x1 + 1] == bot[x]) x1++;   // meseta: su centro
+			cand[nc][0] = (x + x1) * .5f; cand[nc][1] = bot[x]; nc++;
+			x = x1 + 8;
+		}
+		for (int k = 0; k < 3; k++) clock_drip[i][k][0] = -1;
+		int got = 0;
+		while (got < 3) { // los más bajos primero, separados
+			int best = -1;
+			for (int c = 0; c < nc; c++) {
+				if (cand[c][0] < 0) continue;
+				bool far = true;
+				for (int g = 0; g < got; g++) if (fabsf(cand[c][0] - clock_drip[i][g][0]) < 30) far = false;
+				if (!far) { cand[c][0] = -1; continue; }
+				if (best < 0 || cand[c][1] > cand[best][1]) best = c;
+			}
+			if (best < 0) break;
+			clock_drip[i][got][0] = cand[best][0]; clock_drip[i][got][1] = cand[best][1] + 1;
+			cand[best][0] = -1; got++;
+		}
+	}
+	uint8_t *u = malloc((size_t)W * CH);
+	for (int i = 0; i < W * CH; i++) u[i] = (uint8_t)(fminf(f[i], 1.f) * 255.f + .5f);
+	glGenTextures(1, &clock_tex);
+	glBindTexture(GL_TEXTURE_2D, clock_tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, W, CH, 0, GL_RED, GL_UNSIGNED_BYTE, u);
+	glGenerateMipmap(GL_TEXTURE_2D);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	free(u); free(f);
+}
+
+// Uniformes del reloj para el monitor del corazón: HH:MM en la esquina de arriba a la izquierda.
+static void clock_uniforms(struct output *ho, double t) {
+	glUniform1f(glGetUniformLocation(prog_scene, "uClock"), opt_clock && ho);
+	if (!opt_clock || !ho) return;
+	time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+	int hr = tm.tm_hour;
+	if (opt_clock_format == 12) { hr %= 12; if (!hr) hr = 12; }
+	int g[5] = { hr / 10, hr % 10, 10, tm.tm_min / 10, tm.tm_min % 10 };
+	if (opt_clock_format == 12 && hr < 10) g[0] = -1; // 4:31, sin cero delante
+	float H = ho->h * opt_clock_size / 100.f, sc = H / CINK;           // px de pantalla por px de casilla
+	float cx[5], x = 0;
+	for (int i = 0; i < 5; i++) {
+		if (g[i] < 0) { cx[i] = -1e5f; continue; }
+		float adv = g[i] == 10 ? H * .26f : H * .5f;
+		cx[i] = x + adv * .5f; x += adv + (i < 4 ? H * .1f : 0);
+	}
+	float m = ho->h * .05f;
+	bool right = strstr(opt_clock_corner, "right") != NULL, bottom = strstr(opt_clock_corner, "bottom") != NULL;
+	float ox = ho->x + (right ? ho->w - m - x : m) + 10 * sinf(t * .011f);
+	float oy = ho->y + (bottom ? ho->h - m - H * 1.1f : m) + 8 * cosf(t * .013f);
+	float c4[20], d3[45];
+	for (int i = 0; i < 5; i++) {
+		c4[i * 4] = cx[i]; c4[i * 4 + 1] = g[i]; c4[i * 4 + 2] = 0; c4[i * 4 + 3] = 0;
+		for (int k = 0; k < 3; k++) {
+			float *d = clock_drip[g[i] < 0 ? 0 : g[i]][k];
+			d3[(i * 3 + k) * 3] = cx[i] + (d[0] - CW * .5f) * sc;
+			d3[(i * 3 + k) * 3 + 1] = (d[1] - (CBASE - CINK)) * sc;
+			d3[(i * 3 + k) * 3 + 2] = d[0] >= 0 && g[i] >= 0;
+		}
+	}
+	glUniform1f(glGetUniformLocation(prog_scene, "uClkF"), ho->y + ho->h - oy); // suelo (borde de abajo)
+	glUniform2f(glGetUniformLocation(prog_scene, "uClkO"), ox, oy);
+	glUniform3f(glGetUniformLocation(prog_scene, "uClkS"), CW * sc, CH * sc, (CBASE - CINK) * sc);
+	glUniform1f(glGetUniformLocation(prog_scene, "uClkH"), H);
+	glUniform2f(glGetUniformLocation(prog_scene, "uClkW"), x, 1.f / 11.f);
+	glUniform4fv(glGetUniformLocation(prog_scene, "uClkC"), 5, c4);
+	glUniform3fv(glGetUniformLocation(prog_scene, "uDrip"), 15, d3);
+	glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, clock_tex);
+	glUniform1i(glGetUniformLocation(prog_scene, "uClk"), 1);
+}
+
 // ---------------------------------------------------------------- render
 static struct output *heart_output(void) {
 	struct output *o, *first = NULL;
@@ -378,6 +546,7 @@ static void render(struct output *o, double t, struct output *ho) {
 	glUniform1f(glGetUniformLocation(prog_scene, "uLock"), opt_lock);
 	glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, img_tex);
 	glUniform1i(glGetUniformLocation(prog_scene, "uImg"), 0);
+	clock_uniforms(o == ho ? ho : NULL, t);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
 
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -615,6 +784,18 @@ static const char *CONF_TEMPLATE =
 "# Frames per second (30 uses half the power; 60 is smoother).\n"
 "fps = 60\n"
 "\n"
+"# Clock on the heart monitor, with blood dripping from the digits.\n"
+"clock = false\n"
+"\n"
+"# Clock height, in % of the monitor height.\n"
+"clock_size = 20\n"
+"\n"
+"# Corner: top-left, top-right, bottom-left or bottom-right.\n"
+"clock_corner = top-left\n"
+"\n"
+"# 24 (16:05) or 12 (4:05) hour format.\n"
+"clock_format = 24\n"
+"\n"
 "# Heart image (red drawing on black). Empty = the bundled one.\n"
 "image =\n"
 "\n"
@@ -657,6 +838,10 @@ static void write_config(void) {
 		else if (!strcmp(key, "tilt")) fprintf(w, "tilt = %g\n", opt_tilt);
 		else if (!strcmp(key, "font_size")) fprintf(w, "font_size = %d\n", opt_font_px);
 		else if (!strcmp(key, "fps")) fprintf(w, "fps = %g\n", opt_fps);
+		else if (!strcmp(key, "clock")) fprintf(w, "clock = %s\n", B(opt_clock));
+		else if (!strcmp(key, "clock_size")) fprintf(w, "clock_size = %g\n", opt_clock_size);
+		else if (!strcmp(key, "clock_corner")) fprintf(w, "clock_corner = %s\n", opt_clock_corner);
+		else if (!strcmp(key, "clock_format")) fprintf(w, "clock_format = %d\n", opt_clock_format);
 		else if (!strcmp(key, "vessels")) fprintf(w, "vessels = %s\n", B(opt_vessels));
 		else if (!strcmp(key, "image")) fprintf(w, "image =%s%s\n", opt_image ? " " : "", opt_image ? opt_image : "");
 		else fprintf(w, "%s\n", line);
@@ -720,6 +905,11 @@ static void load_config(void) {
 		else if ((!strcmp(k, "font_size") || !strcmp(k, "tamano_letra")) && atoi(v) >= 6) opt_font_px = atoi(v);
 		else if (!strcmp(k, "fps") && atof(v) >= 10) opt_fps = atof(v);
 		else if (!strcmp(k, "vessels")) opt_vessels = yes(v);
+		else if (!strcmp(k, "clock")) opt_clock = yes(v);
+		else if (!strcmp(k, "clock_size") && atof(v) >= 3 && atof(v) <= 60) opt_clock_size = atof(v);
+		else if (!strcmp(k, "clock_corner")) snprintf(opt_clock_corner, sizeof opt_clock_corner, "%s", v);
+		else if (!strcmp(k, "clock_format")) opt_clock_format = atoi(v) == 12 ? 12 : 24;
+		else if (!strcmp(k, "clock_font") && *v && si < 16) opt_clock_font = strcpy(store[si++], v);
 		else if ((!strcmp(k, "image") || !strcmp(k, "imagen")) && *v && si < 16) opt_image = strcpy(store[si++], v);
 	}
 	fclose(f);
@@ -896,7 +1086,7 @@ static void usage(void) {
 	puts(NAME "            show the screensaver now");
 	puts(NAME " --daemon   start it after the idle time in " NAME ".conf");
 	puts("options: [--lock|--no-lock] [--heart OUTPUT] [--fps N] [--bpm N] [--speed PX/S] [--font PATTERN|PATH]");
-	puts("         [--font-size PX] [--image PNG] [--tilt DEGREES] [--timeout S]");
+	puts("         [--font-size PX] [--image PNG] [--tilt DEGREES] [--clock true|false] [--timeout S]");
 	puts("settings: ~/.config/" NAME "/" NAME ".conf");
 	exit(0);
 }
@@ -920,6 +1110,7 @@ int main(int argc, char **argv) {
 		else if (!strcmp(a, "--timeout")) opt_timeout = atof(v);
 		else if (!strcmp(a, "--image")) opt_image = v;
 		else if (!strcmp(a, "--tilt")) opt_tilt = atof(v);
+		else if (!strcmp(a, "--clock")) opt_clock = yes(v);
 		else usage();
 		i++;
 	}
@@ -969,6 +1160,7 @@ int main(int argc, char **argv) {
 	prog_glyph = link_prog(FS_GLYPH);
 	build_atlas();
 	load_image();
+	if (opt_clock) build_clock();
 
 	if (opt_lock) {
 		if (!lock_mgr) { fprintf(stderr, NAME ": the compositor has no ext-session-lock\n"); return 1; }

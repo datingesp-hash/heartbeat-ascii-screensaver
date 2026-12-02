@@ -11,6 +11,8 @@ characters on black, and every pixel keeps changing, which is kind to OLED scree
 - Any key or click closes it.
 - Optional password lock: the first key tears the heart in half, and a red ASCII password field
   appears in the gap. It unlocks as soon as the password is right, without pressing Enter.
+- Optional clock in any corner of the heart monitor (12 or 24 h): tall, rounded digits that light
+  up when a wave passes, with blood drops that form, fall and splash into puddles at the bottom.
 - Fast and light: about 0.6 % of one CPU core, drawn on the GPU.
 
 ## Install
@@ -56,6 +58,7 @@ explained inside the file. Changes apply the next time the screensaver starts.
 | `require_password` | `true` turns it into a lock screen that needs your user password |
 | `heart_monitor` | the monitor the heart beats on (see `hyprctl monitors`) |
 | `bpm`, `wave_speed`, `tilt`, `font_size`, `fps` | how it looks |
+| `clock`, `clock_size`, `clock_corner`, `clock_format` | the clock: on/off, height in % of the monitor, corner (`top-left`, `top-right`, `bottom-left`, `bottom-right`), `24` or `12` hours |
 | `image`, `vessels` | heart picture and its blood vessels |
 
 ## Commands
