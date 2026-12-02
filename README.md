@@ -15,6 +15,14 @@ characters on black, and every pixel keeps changing, which is kind to OLED scree
   up when a wave passes, with blood drops that form, fall and splash into puddles at the bottom.
 - Fast and light: about 0.6 % of one CPU core, drawn on the GPU.
 
+## Video
+
+[![heartbeat-ascii-screensaver demo](assets/demo.gif)](https://github.com/datingesp-hash/heartbeat-ascii-screensaver/releases/download/v1.2.1/heartbeat-ascii-screensaver-demo.mp4)
+
+[Watch the full video (25 s, 1440p, 60 fps)](https://github.com/datingesp-hash/heartbeat-ascii-screensaver/releases/download/v1.2.1/heartbeat-ascii-screensaver-demo.mp4).
+It shows the clock dripping blood, then the password lock: the first key tears the heart open and
+the clock melts away. Typing is simulated in the recording.
+
 ## Install
 
 You need Hyprland, plus these packages on Arch:
