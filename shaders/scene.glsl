@@ -94,7 +94,7 @@ void flesh(vec2 q,float u,float a,float t,inout float I,inout vec3 col){
 // Una gota: se forma colgando de la tira (con cuello) → se suelta y cae estirándose → si cae sobre el
 // campo de contraseña salpica, resbala por encima temblando, baja por el lateral, cuelga de la esquina
 // engordando y cae. Deja rastro de sangre sobre la caja que se va secando.
-bool gBox;float gBoxTop,gBoxX,gPx,gNW;vec2 gCI;
+bool gBox;float gBoxTop,gBoxX,gPx,gNW,gBsc=1.;vec2 gCI;
 const vec3 BL=vec3(.5,0.,.02);
 void blob(vec2 q,vec2 c,vec2 rr,inout float I,inout vec3 col){
   vec2 d=(q-c)/rr;
@@ -136,9 +136,14 @@ void splat(vec2 q,float x,float F,float ts,float rem,float r,vec2 hn,float U,vec
 // fm = modo suelo: solo dibuja (en I2/C2) los charcos; si no, todo menos los charcos.
 void dropCore(vec2 q,vec2 p0,float seed,float t,bool fm,inout float I,inout vec3 col,inout float I2,inout vec3 C2){
   const float g=1.3;
-  bool over=gBox&&abs(p0.x)<gBoxX+.02&&p0.y<gBoxTop-.03;
-  float P0=(over?8.:3.2)+3.*hash(vec2(seed,1.)),qF=(uFloor-uHeart.y)/gPx;
-  float P=P0+sqrt(2.*max(qF-(over?-gBoxTop:p0.y),0.)/g)+(over?1.5:2.5); // le da tiempo a caer y encharcar
+  // El corazón se hincha con cada latido (q va escalado por gBsc). La gota, una vez suelta, cae en
+  // coordenadas de pantalla fijas (sin escalar) y sus tiempos no dependen del latido: si no, salta
+  // de sitio y da tirones con cada latido (justo cuando salen las ondas).
+  vec2 qs=q;q*=gBsc;
+  float px=gPx/gBsc,bT=gBoxTop*gBsc,bX=gBoxX*gBsc;
+  bool over=gBox&&abs(p0.x)<bX+.02&&p0.y<bT-.03;
+  float P0=(over?8.:3.2)+3.*hash(vec2(seed,1.)),qF=(uFloor-uHeart.y)/px;
+  float P=P0+sqrt(2.*max(qF-(over?-bT:p0.y),0.)/g)+(over?1.5:2.5); // le da tiempo a caer y encharcar
   float off=hash(vec2(seed,2.));
   float n=floor(t/P+off),tau=fract(t/P+off)*P;
   vec2 hn=vec2(seed*1.7,n);
@@ -157,60 +162,60 @@ void dropCore(vec2 q,vec2 p0,float seed,float t,bool fm,inout float I,inout vec3
   if(tau<tg){                                                // 1) se hincha colgando de la tira
     float k=tau/tg,rr=r*mix(.3,1.,k*k);
     vec2 c=s0+vec2(0.,rr*1.1+.006*k);
-    blob(q,c,vec2(rr,rr*(1.+.25*k)),I,col);
-    if(abs(q.x-s0.x)<rr*.35&&q.y>s0.y-.003&&q.y<c.y){I=max(I,.8);col=BL;}
+    blob(qs,c,vec2(rr,rr*(1.+.25*k)),I,col);                   // pegada a la tira: late con ella
+    if(abs(qs.x-s0.x)<rr*.35&&qs.y>s0.y-.003&&qs.y<c.y){I=max(I,.8);col=BL;}
     return;
   }
   float tf=tau-tg;
-  bool hit=gBox&&abs(s0.x)<gBoxX&&s0.y<gBoxTop-r;
-  float th=hit?sqrt(2.*max(gBoxTop-r*1.5-s0.y,0.)/g):1e9;
+  bool hit=gBox&&abs(s0.x)<bX&&s0.y<bT-r;
+  float th=hit?sqrt(2.*max(bT-r*1.5-s0.y,0.)/g):1e9;
   if(!hit){                                                   // 2) cae hasta el suelo y hace charco
     float y0=s0.y+r*1.1,thF=sqrt(2.*max(qF-r-y0,0.)/g);
     if(tf<thF)falling(q,s0+vec2(0.,r*1.1+.5*g*tf*tf),g*tf,r,I,col);
-    else if(fm)splat(q,s0.x,qF,tf-thF,tauEnd-tg-thF,r,hn,1.,uCell/gPx,I2,C2);
+    else if(fm)splat(q,s0.x,qF,tf-thF,tauEnd-tg-thF,r,hn,1.,uCell/px,I2,C2);
     return;
   }
   if(tf<th){falling(q,s0+vec2(0.,r*1.1+.5*g*tf*tf),g*tf,r,I,col);return;}  // 2) cae sobre la caja
   float ts=tf-th,dir=s0.x>=0.?1.:-1.;
-  vec2 imp=vec2(s0.x,gBoxTop);
+  vec2 imp=vec2(s0.x,bT);
   if(ts<.4)for(int i=0;i<4;i++){                             // 3) salpicadura
     float a=(float(i)-1.5)*.6+(hash(hn+float(i)*.37)-.5)*.4;
     vec2 v=vec2(sin(a),-cos(a))*(.3+.25*hash(hn+float(i)+.5));
     vec2 pp=imp+v*ts+vec2(0.,.5*g*ts*ts-.006);
-    if(pp.y<gBoxTop-.002)blob(q,pp,vec2(.0065),I,col);
+    if(pp.y<bT-.002)blob(q,pp,vec2(.0065),I,col);
   }
   float acc=.1+.22*hash(hn+2.7);                              // la sangre se pega: arranca despacio
-  float tsl=sqrt(2.*max(gBoxX-abs(s0.x),0.)/acc);
-  float H=-2.*gBoxTop,acc2=.12+.18*hash(hn+3.1),tsd=sqrt(2.*H/acc2);
+  float tsl=sqrt(2.*max(bX-abs(s0.x),0.)/acc);
+  float H=-2.*bT,acc2=.12+.18*hash(hn+3.1),tsd=sqrt(2.*H/acc2);
   float hang=.3+.6*hash(hn+3.3);
-  float sx=dir*(gBoxX+r*.7);                                  // por fuera del lateral
-  float xe=s0.x,ye=gBoxTop;
+  float sx=dir*(bX+r*.7);                                  // por fuera del lateral
+  float xe=s0.x,ye=bT;
   if(ts<tsl){                                                 // 4) resbala por encima, temblando
     xe=s0.x+dir*.5*acc*ts*ts;
     float wob=sin(ts*24.)*exp(-ts*4.),sq=mix(2.,1.4,smoothstep(0.,.15,ts))+.3*wob;
-    blob(q,vec2(xe,gBoxTop-r/sq),vec2(r*sq,r/sq),I,col);
+    blob(q,vec2(xe,bT-r/sq),vec2(r*sq,r/sq),I,col);
   } else if(ts<tsl+tsd){                                      // 5) baja por el lateral
-    xe=dir*gBoxX;
-    float tt=ts-tsl;ye=gBoxTop+.5*acc2*tt*tt;
+    xe=dir*bX;
+    float tt=ts-tsl;ye=bT+.5*acc2*tt*tt;
     blob(q,vec2(sx,ye),vec2(r*.8,r*1.25),I,col);
   } else if(ts<tsl+tsd+hang){                                 // 6) cuelga de la esquina y engorda
-    xe=dir*gBoxX;ye=-gBoxTop;
+    xe=dir*bX;ye=-bT;
     float k=(ts-tsl-tsd)/hang;
-    vec2 c=vec2(sx,-gBoxTop+r*(.4+1.3*k));
+    vec2 c=vec2(sx,-bT+r*(.4+1.3*k));
     blob(q,c,vec2(r*(1.-.15*k),r*(1.+.55*k)),I,col);
-    if(abs(q.x-sx)<r*.4&&q.y>-gBoxTop&&q.y<c.y){I=max(I,.8);col=BL;}
+    if(abs(q.x-sx)<r*.4&&q.y>-bT&&q.y<c.y){I=max(I,.8);col=BL;}
   } else {                                                    // 7) se suelta y cae
-    xe=dir*gBoxX;ye=-gBoxTop;
-    float tt=ts-tsl-tsd-hang,y0=-gBoxTop+r*1.9,thF=sqrt(2.*max(qF-r-y0,0.)/g);
+    xe=dir*bX;ye=-bT;
+    float tt=ts-tsl-tsd-hang,y0=-bT+r*1.9,thF=sqrt(2.*max(qF-r-y0,0.)/g);
     if(tt<thF)falling(q,vec2(sx,y0+.5*g*tt*tt),g*tt,r,I,col);
-    else if(fm)splat(q,sx,qF,tt-thF,tauEnd-tg-th-tsl-tsd-hang-thF,r,hn,1.,uCell/gPx,I2,C2); // y hace charco abajo
+    else if(fm)splat(q,sx,qF,tt-thF,tauEnd-tg-th-tsl-tsd-hang-thF,r,hn,1.,uCell/px,I2,C2); // y hace charco abajo
   }
   // rastro: fila de celdas encima de la caja y columna del lateral; se seca con el tiempo
   float fade=1.-smoothstep(2.5,P*.8,ts);
   if(fade>.05){
-    float x=gCI.x*uCell.x/gPx;
+    float x=gCI.x*uCell.x/px;
     bool top=gCI.y==-3.&&x>min(s0.x,xe)&&x<max(s0.x,xe);
-    bool side=ts>tsl&&gCI.x==dir*(gNW+1.)&&gCI.y>=-2.&&gCI.y*uCell.y/gPx<ye;
+    bool side=ts>tsl&&gCI.x==dir*(gNW+1.)&&gCI.y>=-2.&&gCI.y*uCell.y/px<ye;
     if(top||side){
       float thin=top?mix(.65,.35,abs(x-s0.x)/max(abs(xe-s0.x),1e-3)):.45; // más fino al final
       if(hash(gCI+n)>.82)thin+=.25;                                     // gotitas que se quedan
@@ -343,8 +348,8 @@ void clockAt(vec2 gp,float t,float beat,float ring,inout float I,inout vec3 col)
 void floorPools(vec2 q,float t,float bsc,inout float I,inout vec3 col){
   float qF=(uFloor-uHeart.y)/(uR*bsc);
   if(q.y<qF-.35)return;
-  float sG=gSep,aG=gAng,bX=gBoxX,bT=gBoxTop,bN=gNW,bP=gPx;vec2 pG=gPiv;bool bB=gBox;
-  gSep=.66;gAng=.2;gPiv=vec2(0.,1.15);gPx=uR*bsc;gBox=true;
+  float sG=gSep,aG=gAng,bX=gBoxX,bT=gBoxTop,bN=gNW,bP=gPx,bS=gBsc;vec2 pG=gPiv;bool bB=gBox;
+  gBsc=bsc;gSep=.66;gAng=.2;gPiv=vec2(0.,1.15);gPx=uR*bsc;gBox=true;
   gNW=floor(min(uR*.46,.66*uR*.92)/uCell.x);gBoxX=(gNW+.5)*uCell.x/gPx;gBoxTop=-2.5*uCell.y/gPx;
   float dI=0.;vec3 dC=vec3(0.);
   for(int k=0;k<9;k++){
@@ -363,7 +368,7 @@ void floorPools(vec2 q,float t,float bsc,inout float I,inout vec3 col){
     float sl=clamp(.5+(B.y-A.y)/(8.*sag),.1,.9);
     dropCore(q,vec2(mix(A.x,B.x,sl),mix(A.y,B.y,sl)+sag*4.*sl*(1.-sl)+th*.6),20.+float(k),t,true,dI,dC,I,col);
   }
-  gSep=sG;gAng=aG;gPiv=pG;gBox=bB;gBoxX=bX;gBoxTop=bT;gNW=bN;gPx=bP;
+  gSep=sG;gAng=aG;gPiv=pG;gBox=bB;gBoxX=bX;gBoxTop=bT;gNW=bN;gPx=bP;gBsc=bS;
 }
 
 void main(){
@@ -411,7 +416,7 @@ void main(){
     gSep=sep;gAng=ang;gPiv=piv;
     // geometría del campo de contraseña en unidades de q (para que las gotas choquen con él)
     float bsc=1.+.045*lub+.025*dub;
-    gPx=uR*bsc;
+    gPx=uR*bsc;gBsc=bsc;
     gCI=floor((gp-uHeart)/uCell+.5);
     gBox=uLock>.5&&smoothstep(.55,.85,op)>.5;
     gNW=floor(min(uR*.46,sep*uR*.92)/uCell.x);
