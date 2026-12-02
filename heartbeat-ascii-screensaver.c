@@ -68,7 +68,7 @@ static struct xkb_context *xkb_ctx;
 static struct xkb_keymap *xkb_km;
 static struct xkb_state *xkb_st;
 static char pw[256]; static int pwlen, pw_chars;
-static double open_val, open_target, open_start = -1, last_key, wrong_at = -1e9;
+static double open_val, open_target, open_start = -1, last_key, wrong_at = -1e9, closed_at = -1e9;
 // comprobación en un hilo aparte con unix_chkpwd (el ayudante de PAM): ~15 ms, no bloquea la animación
 static pthread_mutex_t chk_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t chk_cv = PTHREAD_COND_INITIALIZER;
@@ -488,6 +488,7 @@ static void clock_uniforms(struct output *ho, double t) {
 		}
 	}
 	glUniform1f(glGetUniformLocation(prog_scene, "uClkF"), ho->y + ho->h - oy); // suelo (borde de abajo)
+	glUniform1f(glGetUniformLocation(prog_scene, "uClkBack"), t - closed_at);  // desde que el corazón se cerró
 	glUniform2f(glGetUniformLocation(prog_scene, "uClkO"), ox, oy);
 	glUniform3f(glGetUniformLocation(prog_scene, "uClkS"), CW * sc, CH * sc, (CBASE - CINK) * sc);
 	glUniform1f(glGetUniformLocation(prog_scene, "uClkH"), H);
@@ -1204,7 +1205,7 @@ int main(int argc, char **argv) {
 				if (open_target > 0 && mono() - last_key > 25) { pw_clear(); open_target = 0; } // olvidado a medias
 				if (open_val < open_target) open_val = fmin(open_target, open_val + dt / 1.7);
 				else if (open_val > open_target) open_val = fmax(open_target, open_val - dt / 0.9);
-				if (open_val == 0 && open_target == 0) open_start = -1;
+				if (open_val == 0 && open_target == 0 && open_start >= 0) { open_start = -1; closed_at = now_t; }
 			}
 			struct output *ho = heart_output();
 			wl_list_for_each(o, &outputs, link) render(o, now_t, ho);

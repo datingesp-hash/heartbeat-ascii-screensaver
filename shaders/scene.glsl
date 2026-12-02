@@ -4,7 +4,7 @@ uniform float uT,uPeriod,uSpeed,uHeartOn,uR,uTilt,uHasImg,uVes;
 uniform float uOpen,uOpenT,uLen,uWrong,uLock; // desgarro (0..1), segundos desde que empezó, caracteres, segundos desde el fallo, modo contraseña
 uniform vec2 uOrigin,uCell,uShift,uHeart;
 uniform sampler2D uImg;
-uniform float uClock,uClkH,uClkF;uniform vec2 uClkO,uClkW;uniform vec3 uClkS;uniform vec4 uClkC[5];uniform vec3 uDrip[15];
+uniform float uClock,uClkH,uClkF,uClkBack;uniform vec2 uClkO,uClkW;uniform vec3 uClkS;uniform vec4 uClkC[5];uniform vec3 uDrip[15];
 uniform sampler2D uClk;
 out vec4 o;
 float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
@@ -251,12 +251,29 @@ void clockAt(vec2 gp,float t,float beat,float ring,inout float I,inout vec3 col)
   vec2 wd=normalize(gp-uHeart+1e-3);
   float H=uClkH;
   if(p.x<-H*.4-uR*.45||p.x>uClkW.x+H*.4+uR*.45||p.y<-H*.4)return;
-  if(p.y<H*1.3){
+  // Al abrirse el corazón (modo contraseña) el reloj se derrite: cada columna se convierte en sangre,
+  // resbala despacio (espesa) y cae con gravedad estirándose en chorros que se rompen en gotas; abajo
+  // queda un charco que se seca. Al cerrarse vuelve llenándose de sangre de abajo arriba.
+  float mt=uOpenT>0.?uOpenT:0.;
+  float colx=floor(p.x/uCell.x);
+  float tm=max(mt-(.08+.45*hash(vec2(colx,3.7))+.25*hash(vec2(floor(colx/3.),8.1))),0.);
+  float fall=0.,str=1.;
+  if(mt>0.){
+    float g=uR*1.3,tv=max(tm-.35,0.);
+    fall=H*.12*min(tm,.35)/.35+.5*g*tv*tv;                    // primero resbala, luego cae
+    str=1.+2.5*tm*tm;                                         // y se estira
+  }
+  if(p.y<(mt>0.?uClkF:H*1.3)){
     float lod=max(log2(uCell.y*200./H)-1.,0.);
     p-=wd*ring*H*.035;                                        // la onda que pasa abomba las cifras
-    float v=clkField(p,lod);
-    I*=1.-.85*smoothstep(.02,.35,v);                          // fondo oscuro alrededor: contraste
-    float a=smoothstep(.36,.64,v);
+    vec2 pm=vec2(p.x,(p.y-fall)/str);
+    float v=clkField(pm,lod);
+    if(mt>0.)v*=1.-step(uClkF,p.y);
+    I*=1.-.85*smoothstep(.02,.35,v)*(1.-smoothstep(.2,.9,tm));// fondo oscuro alrededor: contraste
+    float th=min(tm,1.2)*.18;
+    float a=smoothstep(.36+th,.64+th,v);                      // los chorros adelgazan
+    if(tm>.3)a*=step(.38,noise(vec2(colx*.7,(p.y-fall)*.035-tm*1.5))); // se rompen en gotas
+    if(mt==0.&&uClkBack<1.4)a*=step((1.-uClkBack/1.2)*H*1.1,p.y+H*.05*noise(vec2(colx*.5,t*3.))); // vuelve llenándose
     if(a>0.){
       vec2 gr=vec2(clkField(p+vec2(uCell.x,0.),lod)-clkField(p-vec2(uCell.x,0.),lod),
                    clkField(p+vec2(0.,uCell.y),lod)-clkField(p-vec2(0.,uCell.y),lod));
@@ -269,9 +286,19 @@ void clockAt(vec2 gp,float t,float beat,float ring,inout float I,inout vec3 col)
       cc=mix(cc,vec3(1.,.5,.4),spec*.7);
       cc=mix(cc,BL,pul*.35);
       cc=mix(cc,vec3(1.,.38,.22),clamp(ring,0.,1.)*.55);       // y la ilumina
+      float bl=smoothstep(0.,.5,tm);                          // se vuelve sangre
+      cc=mix(cc,BL,bl);Ic=mix(Ic,.95,bl);
       I=mix(I,Ic,a);col=mix(col,cc,a);
     }
   }
+  if(mt>0.){                                                  // charco abajo, a lo ancho del reloj
+    float g=uR*1.3,land=sqrt(2.*max(uClkF-H,0.)/g)+.6;
+    float k=smoothstep(land,land+.8,mt),dry=1.-smoothstep(6.,14.,mt);
+    float ph=uCell.y*(1.2+1.3*noise(vec2(p.x*.012,7.)))*k;
+    if(p.x>-H*.1&&p.x<uClkW.x+H*.1&&p.y>uClkF-ph&&p.y<uClkF&&dry>.05){I=max(I,.9*dry+.05);col=mix(BL,vec3(.3,0.,.02),1.-dry);}
+    return;                                                   // mientras está abierto, sin gotas nuevas
+  }
+  if(uClkBack<1.4)return;
   for(int k=0;k<15;k++)if(uDrip[k].z>.5)cdrop(p,uDrip[k].xy,float(k),t,I,col);
 }
 
