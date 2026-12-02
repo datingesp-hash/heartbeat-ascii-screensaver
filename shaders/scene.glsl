@@ -70,7 +70,34 @@ float heartAt(vec2 q,float t,float ph,float beat,float blood,out vec3 hc){
 float imgAt(vec2 q,float lod){vec2 uv=rot(uTilt)*q*.5+.5;
   if(any(lessThan(uv,vec2(0.)))||any(greaterThan(uv,vec2(1.))))return 0.;return textureLod(uImg,uv,lod).r;}
 // línea del desgarro (vertical en pantalla, irregular)
-float crack(float y){return .045*(fbm(vec2(y*4.,7.3))-.5)*2.+.018*sin(y*31.)+.008*sin(y*83.+1.);}
+float crack(float y){return .06*(fbm(vec2(y*4.,7.3))-.5)*2.+.022*sin(y*29.)+.012*abs(sin(y*71.+1.))-.006;}
+
+// transformación de cada mitad (de su sitio original a la pantalla) mientras se abre
+float gSep,gAng;vec2 gPiv;
+vec2 fwdL(vec2 p){return rot(gAng)*(p-gPiv)+gPiv-vec2(gSep,0.);}
+vec2 fwdR(vec2 p){return rot(-gAng)*(p-gPiv)+gPiv+vec2(gSep,0.);}
+// carne desgarrada: u = posición a lo ancho (-1 arriba .. 1 abajo), a = a lo largo
+void flesh(vec2 q,float u,float a,float t,inout float I,inout vec3 col){
+  float nz=sqrt(max(1.-u*u,0.));
+  float f=noise(vec2(a*45.,u*3.)+q*vec2(20.,70.));
+  float wet=smoothstep(.35,.8,-u)*nz;                    // brillo húmedo en la cara de arriba
+  I=.32+.42*nz+.22*f+.35*wet;
+  col=mix(vec3(.36,0.,.05),vec3(1.,.13,.11),clamp(nz*.7+f*.35,0.,1.));
+  col=mix(col,vec3(1.,.52,.42),wet*.6);
+  col=mix(col,vec3(.48,0.,.02),smoothstep(.35,.9,u)*.75); // sangre que se acumula abajo
+}
+// colgajo que cuelga de E con largo L, balanceándose
+bool flap(vec2 q,vec2 E,float L,float w,float lean,float ph0,float t,inout float I,inout vec3 col){
+  float u=(q.y-E.y)/L;
+  if(u<0.||u>1.)return false;
+  float xc=E.x+lean*u+sin(t*1.9+ph0)*.018*u*u;
+  float wd=w*(1.-.85*u*u)*(.85+.3*noise(vec2(q.y*50.,ph0)));
+  float d=(q.x-xc)/max(wd,1e-4);
+  if(abs(d)>1.)return false;
+  flesh(q,d*.8,q.y,t,I,col);
+  if(u>.78){I=max(I,.85);col=mix(col,vec3(.5,0.,.02),smoothstep(.78,.95,u));} // punta empapada
+  return true;
+}
 
 void main(){
   vec2 cell=floor(gl_FragCoord.xy);
@@ -109,6 +136,7 @@ void main(){
     float sep=.66*mix(.04*smoothstep(0.,.3,op),1.,smoothstep(.27,1.,op));
     float ang=.2*smoothstep(.27,1.,op);
     vec2 piv=vec2(0.,1.15);
+    gSep=sep;gAng=ang;gPiv=piv;
     vec2 ql=rot(-ang)*(q+vec2(sep,0.)-piv)+piv;
     vec2 qr=rot(ang)*(q-vec2(sep,0.)-piv)+piv;
     bool onL=ql.x<crack(ql.y),onR=qr.x>crack(qr.y);
@@ -127,7 +155,7 @@ void main(){
         float f=noise(qq*vec2(25.,140.)+3.),w=smoothstep(.035,0.,edge)*smoothstep(0.,.12,op);
         Ih=mix(Ih,.35+.6*f,w);
         hc=mix(hc,mix(vec3(.4,0.,.04),vec3(1.,.22,.16),f),w);
-        if(edge<.008){Ih=mix(Ih,.95,w);hc=mix(hc,vec3(.55,0.,.03),w);}
+        if(edge<.01){Ih=mix(Ih,.95,w);hc=mix(hc,mix(vec3(.55,0.,.03),vec3(1.,.4,.32),step(.7,f)),w);} // filo mojado
       }
       I=Ih*(1.-.12*op);col=hc;
     } else {
@@ -136,16 +164,46 @@ void main(){
       I+=h;col=mix(col,vec3(.85,.02,.07),clamp(h*2.,0.,1.));
     }
     if(op>0.){
-      // fibras que unen las dos mitades: se tensan, se estiran y se rompen una a una
-      for(int k=0;k<10;k++){
-        float yk=-.62+float(k)*.15+hash(vec2(k,3.))*.07;
-        float snap=.16+.26*hash(vec2(k,7.));
-        if(op>=snap||abs(q.x)>sep+.03)continue;
-        if(imgAt(vec2(crack(yk),yk),3.)<.15)continue;
-        float xn=q.x/(sep+.03),u=op/snap;
-        float d=abs(q.y-yk-.07*u*(1.-xn*xn));
-        float th=.011*(1.-u)+.003;
-        if(d<th){I=.6+.35*noise(q*vec2(300.,40.));col=vec3(.55,0.,.05);}
+      // pliegues de carne entre las dos mitades: tiras que se estiran y se descuelgan por su peso;
+      // unas aguantan (balanceándose) y otras se parten y quedan colgando de cada borde, goteando
+      for(int k=0;k<9;k++){
+        float h1=hash(vec2(k,21.)),h2=hash(vec2(k,23.)),h3=hash(vec2(k,29.));
+        float y0=-.6+float(k)*.15+h1*.06;
+        if(imgAt(vec2(crack(y0),y0),3.)<.15)continue;
+        float y1=y0+(h2-.5)*.1;
+        vec2 A=fwdL(vec2(crack(y0)-.004,y0)),B=fwdR(vec2(crack(y1)+.004,y1));
+        float snap=h3<.45?9.:.32+.4*h2;
+        float w0=.04+.03*h1;
+        if(op<snap){
+          float s=(q.x-A.x)/max(B.x-A.x,1e-3);
+          if(s<0.||s>1.)continue;
+          float st=clamp(op/min(snap,1.),0.,1.),mid=1.-abs(2.*s-1.);
+          float sag=(.015+.24*smoothstep(.2,1.,op))*(snap>2.?1.:1.-.4*st)+.014*sin(t*1.3+float(k)*2.1)*smoothstep(.3,1.,op);
+          float yc=mix(A.y,B.y,s)+sag*4.*s*(1.-s);
+          float th=w0*mix(1.,snap>2.?.42:.12+.3*(1.-st),mid);
+          float d=(q.y-yc)/th;
+          if(abs(d)<1.)flesh(q,d,s,t,I,col);
+          // gota que cuelga del punto más bajo de las tiras enteras
+          if(snap>2.){
+            float dy=fract(t*.35+h2);
+            vec2 dp=vec2(mix(A.x,B.x,.5),mix(A.y,B.y,.5)+sag+th*.6+.5*dy*dy);
+            if(length((q-dp)*vec2(1.,.6))<.012){I=.95;col=vec3(.5,0.,.02);}
+          }
+        } else {
+          float L=min(.08+.9*(op-snap),.26+.22*h1);
+          flap(q,A,L,w0,.035,float(k)*3.,t,I,col);
+          flap(q,B,L*(.8+.4*h2),w0,-.035,float(k)*3.+1.,t,I,col);
+        }
+      }
+      // lenguas de tejido sueltas colgando de los bordes rotos
+      for(int k=0;k<8;k++){
+        float h1=hash(vec2(k,41.)),h2=hash(vec2(k,43.));
+        float y=-.5+h1*1.05;
+        if(op<.35||imgAt(vec2(crack(y),y),3.)<.2)continue;
+        bool left=k<4;
+        vec2 E=left?fwdL(vec2(crack(y)-.002,y)):fwdR(vec2(crack(y)+.002,y));
+        float L=(.1+.22*h2)*smoothstep(.35,.8,op);
+        flap(q,E,L,.022+.018*h2,left?.03:-.03,float(k)*1.7+5.,t,I,col);
       }
       // gotas de sangre que caen de los bordes rotos
       for(int k=0;k<12;k++){
