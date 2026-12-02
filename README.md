@@ -20,8 +20,7 @@ characters on black, and every pixel keeps changing, which is kind to OLED scree
 [![heartbeat-ascii-screensaver demo](assets/demo.gif)](https://github.com/datingesp-hash/heartbeat-ascii-screensaver/releases/download/v1.2.1/heartbeat-ascii-screensaver-demo.mp4)
 
 [Watch the full video (25 s, 1440p, 60 fps)](https://github.com/datingesp-hash/heartbeat-ascii-screensaver/releases/download/v1.2.1/heartbeat-ascii-screensaver-demo.mp4).
-It shows the clock dripping blood, then the password lock: the first key tears the heart open and
-the clock melts away. Typing is simulated in the recording.
+It shows the clock but is optional, and you can also tweak other settings!
 
 ## Install
 
