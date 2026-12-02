@@ -79,6 +79,7 @@ static volatile int chk_ok;
 static int chk_efd = -1;
 static char user_name[64];
 static const char *test_type;
+static double test_delay = 1.2;
 
 // ---------------------------------------------------------------- estado
 struct output {
@@ -1118,6 +1119,7 @@ int main(int argc, char **argv) {
 
 	if (daemon) return daemon_main();
 	test_type = getenv("HEARTBEAT_TEST_TYPE"); if (!test_type) test_type = getenv("LATIDO_TEST_TYPE");
+	if (getenv("HEARTBEAT_TEST_DELAY")) test_delay = atof(getenv("HEARTBEAT_TEST_DELAY"));
 	signal(SIGCHLD, SIG_DFL); // el vigilante lo ignora y se hereda; aquí hace falta esperar a unix_chkpwd
 	if (opt_lock) {
 		struct passwd *pwd = getpwuid(getuid());
@@ -1197,7 +1199,7 @@ int main(int argc, char **argv) {
 			if (opt_timeout > 0 && now_t > opt_timeout) { unlock_ok = true; break; }
 			if (opt_lock) {
 				double dt = now_t - prev;
-				if (test_type && now_t > 1.2 && (size_t)pw_chars < strlen(test_type) && now_t - 1.2 > pw_chars * 0.22) {
+				if (test_type && now_t > test_delay && (size_t)pw_chars < strlen(test_type) && now_t - test_delay > pw_chars * 0.22 + 0.06 * sin(pw_chars * 2.7)) {
 					pw[pwlen++] = test_type[pw_chars++]; // solo para pruebas (LATIDO_TEST_TYPE)
 					if (open_target < 1) { open_target = 1; open_start = now_t; }
 					last_key = mono();
