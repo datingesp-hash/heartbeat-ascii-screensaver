@@ -1,6 +1,6 @@
 #version 300 es
 precision highp float;
-uniform float uT,uPeriod,uSpeed,uHeartOn,uR,uTilt,uHasImg;
+uniform float uT,uPeriod,uSpeed,uHeartOn,uR,uTilt,uHasImg,uVes;
 uniform float uOpen,uOpenT,uLen,uWrong,uLock; // desgarro (0..1), segundos desde que empezó, caracteres, segundos desde el fallo, modo contraseña
 uniform vec2 uOrigin,uCell,uShift,uHeart;
 uniform sampler2D uImg;
@@ -36,6 +36,7 @@ float heartAt(vec2 q,float t,float ph,float beat,float blood,out vec3 hc){
   // vasos trazados sobre el dibujo: vd = distancia relativa al radio, vs = recorrido desde la raíz
   float vd=1e9,vs=0.,vbig=0.;vec2 vn=vec2(0.);
   for(int i=0;i<NSEG;i++){
+    if(uVes<.5)break;
     vec4 A=SA[i],B=SB[i];
     vec2 pa=uv-A.xy,ba=A.zw-A.xy;
     float h=clamp(dot(pa,ba)/dot(ba,ba),0.,1.);
@@ -214,7 +215,7 @@ void main(){
   float I=bg+.6*ring;
   vec3 col=mix(vec3(.35,0.,.04),vec3(1.,.06,.08),smoothstep(.1,.7,I));
   col=mix(col,vec3(1.,.38,.22),smoothstep(.75,1.3,ring)*.6);
-  if(uHeartOn>.5&&uHasImg>.5){
+  if(uHeartOn>.5&&(uHasImg>.5||uLock>.5)){ // sin imagen: solo el campo de contraseña
     vec2 q=(gp-uHeart)/uR;
     q/=1.+.045*lub+.025*dub;
     // Desgarro: primero el tejido se estira (rendija pequeña, fibras tensas) y luego se rompe y
@@ -299,7 +300,7 @@ void main(){
         flap(q,E,L,.022+.018*h2,left?.03:-.03,float(k)*1.7+5.,t,I,col);
       }
       // dos tiras más arriba y en diagonal (un extremo más alto que el otro); no se rompen
-      for(int k=0;k<2;k++){
+      for(int k=0;k<(uHasImg>.5?2:0);k++){
         float y0=k==0?-.74:-.5, dy=k==0?.24:-.2;
         float w0=k==0?.05:.042;
         vec2 A=fwdL(vec2(crack(y0)-.004,y0)),B=fwdR(vec2(crack(y0+dy)+.004,y0+dy));

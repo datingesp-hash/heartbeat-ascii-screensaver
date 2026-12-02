@@ -1,69 +1,80 @@
-# latido 1.0
+# heartbeat-ascii-screensaver
 
-An ASCII screensaver for Hyprland (Wayland): an anatomical heart beats on one monitor while
-waves of blood spread across every monitor in sync. Blood runs through the coronary vessels.
-With `require_password = true` it is a real session lock: the first key tears the heart open and
-a red ASCII password field appears in the gap; it unlocks as soon as the password is right.
+A lightweight ASCII screensaver and lock screen for Hyprland (Wayland).
+
+An anatomical heart beats on your main monitor, with blood flowing through its vessels. On every
+beat, waves of blood spread out across all your monitors in sync. Everything is drawn in red ASCII
+characters on black, and every pixel keeps changing, which is kind to OLED screens.
+
+- Starts after a set idle time, but not while media is playing, a game is running or a window is
+  fullscreen.
+- Any key or click closes it.
+- Optional password lock: the first key tears the heart in half, and a red ASCII password field
+  appears in the gap. It unlocks as soon as the password is right, without pressing Enter.
+- Fast and light: about 0.6 % of one CPU core, drawn on the GPU.
 
 ## Install
 
-    ./install.sh              # install or update
-    ./install.sh --uninstall  # remove (keeps your settings file)
+You need Hyprland, plus these packages on Arch:
 
-The installer checks the dependencies (on Arch it prints the `pacman` line if something is
-missing), builds, installs into `~/.local`, creates the settings file, adds Super+L and the idle
-daemon to `~/.config/hypr/hyprland.lua` (or `hyprland.conf`) inside a `>>> latido` block (with a
-backup of the file) and starts the daemon.
+    sudo pacman -S --needed base-devel wayland mesa freetype2 fontconfig libpng libxkbcommon python pam
 
-Dependencies: a C compiler, make, pkg-config, wayland-scanner, python3 (build only), wayland,
-mesa (EGL + GLES 3), freetype2, fontconfig, libpng, libxkbcommon, pam (`unix_chkpwd`).
+Then:
+
+    git clone https://github.com/datingesp-hash/heartbeat-ascii-screensaver
+    cd heartbeat-ascii-screensaver
+    ./install.sh
+
+That's it. Press **Super+L** to see it. It also starts by itself after 20 minutes idle.
+
+The installer:
+- builds the program and puts it in `~/.local/bin`;
+- creates the settings file;
+- adds Super+L and the idle watcher to your Hyprland config, inside a marked block, after backing
+  up the file.
+
+Run `./install.sh` again to update, or `./install.sh --uninstall` to remove it. Uninstalling keeps
+your settings.
+
+### The heart image
+
+The heart is drawn from `assets/heart.png`, a red drawing on black. To use another picture, set
+`image = /path/to/heart.png` in the settings. The blood vessels are traced by hand for the bundled
+drawing, so set `vessels = false` if you change it.
 
 ## Settings
 
-`~/.config/latido/latido.conf` — plain `key = value`, every option explained inside.
-Idle time (`minutes`), what keeps it from starting (media, games, fullscreen, gamepads),
-`require_password`, heart monitor, bpm, wave speed, tilt, character size, fps, image.
+Edit `~/.config/heartbeat-ascii-screensaver/heartbeat-ascii-screensaver.conf`. Every option is
+explained inside the file. Changes apply the next time the screensaver starts.
+
+| Option | What it does |
+|---|---|
+| `minutes` | idle time before it starts (0 = only with Super+L) |
+| `respect_media`, `respect_games`, `respect_fullscreen` | don't start while media is playing, a game is running or a window is fullscreen |
+| `watch_gamepads` | gamepad use counts as activity |
+| `games`, `not_games` | extra programs that count as games, or that don't |
+| `require_password` | `true` turns it into a lock screen that needs your user password |
+| `heart_monitor` | the monitor the heart beats on (see `hyprctl monitors`) |
+| `bpm`, `wave_speed`, `tilt`, `font_size`, `fps` | how it looks |
+| `image`, `vessels` | heart picture and its blood vessels |
 
 ## Commands
 
-    latido                    show it now (what Super+L does)
-    latido --daemon           idle watcher (started with Hyprland)
-    latido --timeout 10       closes by itself after 10 s (also unlocks: safe for testing)
-    latido --lock / --no-lock force password mode on or off
-    LATIDO_DEBUG=1 latido --daemon   explains why it does or doesn't start
-
-## Files
-
-In this folder (source):
-
-| File | What it is |
-|---|---|
-| `latido.c` | the whole program: Wayland surfaces, session lock, keyboard, password check, idle daemon, settings |
-| `shaders/scene.glsl` | the scene: heart, vessels and blood, waves, tear, flesh strands, drops, password field |
-| `assets/heart.png` | the heart drawing (red on black) |
-| `tools/vessels.py` | the vessel tree, traced by hand over `heart.png` |
-| `tools/embed.py` | puts the shader (plus vessels) into the program at build time |
-| `protocol/*.xml` | Wayland protocols used (layer-shell, xdg-output, idle-notify, session-lock) |
-| `Makefile` | build (`make`) and install (`make install`) |
-| `install.sh` | automatic installer / uninstaller |
-| `build/` | generated while building (can be deleted) |
-
-Installed:
-
-| File | What it is |
-|---|---|
-| `~/.local/bin/latido` | the program (one binary, ~100 KB) |
-| `~/.local/share/latido/heart.png` | the heart image |
-| `~/.config/latido/latido.conf` | your settings |
-| `~/.config/hypr/hyprland.lua` | `>>> latido` block: Super+L, daemon at login, lock safety net |
-| `$XDG_RUNTIME_DIR/latido.lock`, `latido-daemon.lock` | single-instance locks (temporary) |
+    heartbeat-ascii-screensaver               show it now
+    heartbeat-ascii-screensaver --timeout 10  close by itself after 10 s; it also unlocks, so it's safe for testing
+    heartbeat-ascii-screensaver --daemon      the idle watcher (started with Hyprland)
+    HEARTBEAT_DEBUG=1 heartbeat-ascii-screensaver --daemon   shows why it starts or doesn't
 
 ## How it works
 
-Two GPU passes: the scene is computed once per character cell (a small texture), then each pixel
-only copies its glyph from a font atlas sorted by ink density. ~0.6 % of one CPU core.
-The waves use global coordinates, so they cross monitors in sync. The character grid and the
-heart drift slowly so no pixel stays lit on an OLED.
+The whole program is one C file, plus one shader. It uses these Wayland protocols:
+- layer-shell for the screensaver;
+- ext-session-lock for the real lock;
+- ext-idle-notify to detect idle time;
+- xdg-output so the waves line up across monitors.
 
-Passwords are checked with `unix_chkpwd` (the PAM helper, ~15 ms) in a separate thread on every
-key, so no Enter is needed; it does not count towards `pam_faillock`.
+The scene is computed once per character cell, then each pixel copies its glyph from a font atlas
+sorted by ink density. The character grid and the heart drift slowly so no pixel stays lit.
+
+Passwords are checked on every key with `unix_chkpwd`, the standard PAM helper, in a separate
+thread.

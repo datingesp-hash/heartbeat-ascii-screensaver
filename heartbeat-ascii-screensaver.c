@@ -1,4 +1,4 @@
-// latido — salvapantallas ASCII: un corazón que late en un monitor y ondas que cruzan todos.
+// heartbeat-ascii-screensaver (antes latido) — salvapantallas ASCII: un corazón que late en un monitor y ondas que cruzan todos.
 // Wayland layer-shell + OpenGL ES 3. Dos pasadas: la escena se calcula una vez por celda de
 // carácter (unas decenas de miles por pantalla) y luego cada píxel solo copia su glifo.
 // Sale con cualquier tecla o clic.
@@ -34,6 +34,8 @@
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "ext-idle-notify-v1-client-protocol.h"
 #include "ext-session-lock-v1-client-protocol.h"
+
+#define NAME "heartbeat-ascii-screensaver"
 #include <xkbcommon/xkbcommon.h>
 #include <pthread.h>
 #include <pwd.h>
@@ -45,6 +47,7 @@
 
 // ---------------------------------------------------------------- opciones
 static const char *opt_heart = "DP-2";
+static bool opt_vessels = true;
 static double opt_fps = 60, opt_bpm = 66, opt_speed = 650, opt_timeout = 0;
 static int opt_font_px = 10;
 static const char *opt_font = "monospace:style=Bold";
@@ -247,7 +250,7 @@ static char *font_path(void) {
 static void build_atlas(void) {
 	FT_Library ft; FT_Face face;
 	char *path = font_path();
-	if (!path || FT_Init_FreeType(&ft) || FT_New_Face(ft, path, 0, &face)) { fprintf(stderr, "latido: no puedo abrir la fuente %s\n", path ? path : opt_font); exit(1); }
+	if (!path || FT_Init_FreeType(&ft) || FT_New_Face(ft, path, 0, &face)) { fprintf(stderr, NAME ": cannot open font %s\n", path ? path : opt_font); exit(1); }
 	FT_Set_Pixel_Sizes(face, 0, opt_font_px);
 	int asc = face->size->metrics.ascender >> 6, desc = -(face->size->metrics.descender >> 6);
 	FT_Load_Char(face, 'M', FT_LOAD_DEFAULT);
@@ -302,15 +305,15 @@ static void load_image(void) {
 	const char *path = opt_image;
 	if (!path) {
 		const char *xd = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
-		if (xd) snprintf(def, sizeof def, "%s/latido/heart.png", xd);
-		else snprintf(def, sizeof def, "%s/.local/share/latido/heart.png", home ? home : "");
+		if (xd) snprintf(def, sizeof def, "%s/" NAME "/heart.png", xd);
+		else snprintf(def, sizeof def, "%s/.local/share/" NAME "/heart.png", home ? home : "");
 		path = def;
 	}
 	png_image im; memset(&im, 0, sizeof im); im.version = PNG_IMAGE_VERSION;
-	if (!png_image_begin_read_from_file(&im, path)) { fprintf(stderr, "latido: sin imagen %s\n", path); return; }
+	if (!png_image_begin_read_from_file(&im, path)) { fprintf(stderr, NAME ": no heart image at %s (waves only)\n", path); return; }
 	im.format = PNG_FORMAT_RGB;
 	uint8_t *rgb = malloc(PNG_IMAGE_SIZE(im));
-	if (!rgb || !png_image_finish_read(&im, NULL, rgb, 0, NULL)) { fprintf(stderr, "latido: imagen ilegible %s\n", path); free(rgb); return; }
+	if (!rgb || !png_image_finish_read(&im, NULL, rgb, 0, NULL)) { fprintf(stderr, NAME ": cannot read image %s\n", path); free(rgb); return; }
 	size_t n = (size_t)im.width * im.height;
 	uint8_t *r = malloc(n);
 	for (size_t i = 0; i < n; i++) r[i] = rgb[i * 3];
@@ -366,6 +369,7 @@ static void render(struct output *o, double t, struct output *ho) {
 	glUniform2f(glGetUniformLocation(prog_scene, "uHeart"), hx, hy);
 	glUniform1f(glGetUniformLocation(prog_scene, "uTilt"), opt_tilt * M_PI / 180.0);
 	glUniform1f(glGetUniformLocation(prog_scene, "uHasImg"), has_img);
+	glUniform1f(glGetUniformLocation(prog_scene, "uVes"), opt_vessels);
 	double e = open_val; // aceleración del desgarro
 	glUniform1f(glGetUniformLocation(prog_scene, "uOpen"), e * e * (3 - 2 * e));
 	glUniform1f(glGetUniformLocation(prog_scene, "uOpenT"), open_start < 0 ? 0 : t - open_start);
@@ -430,7 +434,7 @@ static void lock_configure(void *data, struct ext_session_lock_surface_v1 *l, ui
 static const struct ext_session_lock_surface_v1_listener lock_surface_listener = { lock_configure };
 static void lock_locked(void *d, struct ext_session_lock_v1 *l) {}
 static void lock_finished(void *d, struct ext_session_lock_v1 *l) {
-	fprintf(stderr, "latido: el compositor no deja bloquear (¿otro bloqueo activo?)\n");
+	fprintf(stderr, NAME ": the compositor refused the lock (another locker running?)\n");
 	running = false;
 }
 static const struct ext_session_lock_v1_listener lock_listener = { lock_locked, lock_finished };
@@ -457,7 +461,7 @@ static void create_surface(struct output *o) {
 		ext_session_lock_surface_v1_add_listener(o->lsurf, &lock_surface_listener, o);
 		return;
 	}
-	o->layer = zwlr_layer_shell_v1_get_layer_surface(layer_shell, o->surf, o->wl, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "latido");
+	o->layer = zwlr_layer_shell_v1_get_layer_surface(layer_shell, o->surf, o->wl, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, NAME);
 	zwlr_layer_surface_v1_set_anchor(o->layer, 15);
 	zwlr_layer_surface_v1_set_exclusive_zone(o->layer, -1);
 	zwlr_layer_surface_v1_set_keyboard_interactivity(o->layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
@@ -547,15 +551,15 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {
 static const struct wl_registry_listener reg_listener = { reg_global, reg_remove };
 
 // ---------------------------------------------------------------- main
-// ---------------------------------------------------------------- ajustes (~/.config/latido/latido.conf)
+// ---------------------------------------------------------------- ajustes (~/.config/heartbeat-ascii-screensaver/heartbeat-ascii-screensaver.conf)
 static double opt_minutes = 20;
 static bool opt_media = true, opt_games = true, opt_fullscreen = true, opt_pads = true;
 static char opt_gamelist[512] = "gamescope, eden, ryujinx, rpcs3, pcsx2, dolphin-emu, retroarch, cemu, shadps4";
 static char opt_ignore[512] = "glasslauncher";
-static char conf_path[512];
+static char conf_path[1024];
 
 static const char *CONF_TEMPLATE =
-"# latido settings (the beating-heart screensaver).\n"
+"# heartbeat-ascii-screensaver settings.\n"
 "# Change the value after \"=\" and save. It applies the next time the screensaver starts\n"
 "# (the idle time applies right away). Lines starting with # are comments.\n"
 "\n"
@@ -592,7 +596,8 @@ static const char *CONF_TEMPLATE =
 "\n"
 "# --- Look -------------------------------------------------------------------------\n"
 "\n"
-"# Monitor where the heart beats (the others only show the waves).\n"
+"# Monitor where the heart beats (the others only show the waves). If it isn't\n"
+"# connected, the first monitor is used. List them with: hyprctl monitors\n"
 "heart_monitor = DP-2\n"
 "\n"
 "# Beats per minute.\n"
@@ -611,8 +616,11 @@ static const char *CONF_TEMPLATE =
 "fps = 60\n"
 "\n"
 "# Heart image (red drawing on black). Empty = the bundled one.\n"
-"# The blood vessels are traced for the bundled image.\n"
-"image =\n";
+"image =\n"
+"\n"
+"# Blood vessels with flowing blood. They are traced by hand for the bundled drawing:\n"
+"# set false if you use your own image.\n"
+"vessels = true\n";
 
 static char *trim(char *s) {
 	while (*s == ' ' || *s == '\t') s++;
@@ -622,9 +630,9 @@ static char *trim(char *s) {
 }
 static bool yes(const char *v) { return !strcasecmp(v, "si") || !strcasecmp(v, "sí") || !strcasecmp(v, "yes") || !strcmp(v, "1") || !strcasecmp(v, "true"); }
 
-// Reescribe latido.conf en inglés con los valores actuales (para los .conf antiguos en castellano).
+// Reescribe el .conf en inglés con los valores actuales (para los .conf antiguos en castellano).
 static void write_config(void) {
-	char bak[600]; snprintf(bak, sizeof bak, "%s.es.bak", conf_path);
+	char bak[1100]; snprintf(bak, sizeof bak, "%s.old", conf_path);
 	rename(conf_path, bak);
 	FILE *w = fopen(conf_path, "w");
 	if (!w) return;
@@ -649,6 +657,7 @@ static void write_config(void) {
 		else if (!strcmp(key, "tilt")) fprintf(w, "tilt = %g\n", opt_tilt);
 		else if (!strcmp(key, "font_size")) fprintf(w, "font_size = %d\n", opt_font_px);
 		else if (!strcmp(key, "fps")) fprintf(w, "fps = %g\n", opt_fps);
+		else if (!strcmp(key, "vessels")) fprintf(w, "vessels = %s\n", B(opt_vessels));
 		else if (!strcmp(key, "image")) fprintf(w, "image =%s%s\n", opt_image ? " " : "", opt_image ? opt_image : "");
 		else fprintf(w, "%s\n", line);
 		#undef B
@@ -661,9 +670,24 @@ static void write_config(void) {
 static void load_config(void) {
 	const char *xc = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
 	char dir[480];
-	if (xc) snprintf(dir, sizeof dir, "%s/latido", xc); else snprintf(dir, sizeof dir, "%s/.config/latido", home ? home : "");
-	snprintf(conf_path, sizeof conf_path, "%s/latido.conf", dir);
+	char base[400];
+	if (xc) snprintf(base, sizeof base, "%s", xc); else snprintf(base, sizeof base, "%s/.config", home ? home : "");
+	snprintf(dir, sizeof dir, "%s/" NAME, base);
+	snprintf(conf_path, sizeof conf_path, "%s/" NAME ".conf", dir);
 	FILE *f = fopen(conf_path, "r");
+	bool imported = false;
+	if (!f) { // antes se llamaba latido: se trae su archivo de ajustes
+		char old[600]; snprintf(old, sizeof old, "%s/latido/latido.conf", base);
+		FILE *o = fopen(old, "r");
+		if (o) {
+			mkdir(dir, 0755);
+			FILE *w = fopen(conf_path, "w");
+			if (w) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, o))) fwrite(b, 1, n, w); fclose(w); }
+			fclose(o);
+			f = fopen(conf_path, "r");
+			imported = true;
+		}
+	}
 	if (!f) {
 		mkdir(dir, 0755);
 		FILE *w = fopen(conf_path, "w");
@@ -695,13 +719,14 @@ static void load_config(void) {
 		else if ((!strcmp(k, "tilt") || !strcmp(k, "inclinacion"))) opt_tilt = atof(v);
 		else if ((!strcmp(k, "font_size") || !strcmp(k, "tamano_letra")) && atoi(v) >= 6) opt_font_px = atoi(v);
 		else if (!strcmp(k, "fps") && atof(v) >= 10) opt_fps = atof(v);
+		else if (!strcmp(k, "vessels")) opt_vessels = yes(v);
 		else if ((!strcmp(k, "image") || !strcmp(k, "imagen")) && *v && si < 16) opt_image = strcpy(store[si++], v);
 	}
 	fclose(f);
-	if (spanish) write_config(); // .conf antiguo en castellano → en inglés, con los mismos valores
+	if (spanish || imported) write_config(); // .conf antiguo en castellano → en inglés, con los mismos valores
 }
 
-// ---------------------------------------------------------------- vigilante (latido --daemon)
+// ---------------------------------------------------------------- vigilante (--daemon)
 // Salta tras `minutos` sin actividad. El aviso de inactividad de Wayland ya respeta a quien pide
 // mantener la pantalla (vídeos); además: reproducción (MPRIS), juegos, pantalla completa y mandos.
 static struct ext_idle_notifier_v1 *idle_notifier;
@@ -710,8 +735,8 @@ static bool is_idle;
 static double last_pad;
 
 static bool dbg;
-static void idled(void *d, struct ext_idle_notification_v1 *n) { is_idle = true; if (dbg) fprintf(stderr, "latido: inactivo\n"); }
-static void resumed(void *d, struct ext_idle_notification_v1 *n) { is_idle = false; if (dbg) fprintf(stderr, "latido: actividad\n"); }
+static void idled(void *d, struct ext_idle_notification_v1 *n) { is_idle = true; if (dbg) fprintf(stderr, NAME ": idle\n"); }
+static void resumed(void *d, struct ext_idle_notification_v1 *n) { is_idle = false; if (dbg) fprintf(stderr, NAME ": active\n"); }
 static const struct ext_idle_notification_v1_listener idle_listener = { idled, resumed };
 
 static void d_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
@@ -769,11 +794,11 @@ static bool game_running(void) {
 	return hit;
 }
 static const char *blocked(void) {
-	if (opt_pads && mono() - last_pad < opt_minutes * 60) return "mando";
-	if (opt_media && cmd_has("playerctl -a status 2>/dev/null", "Playing")) return "reproduciendo";
-	if (opt_fullscreen && cmd_has("hyprctl -j activewindow 2>/dev/null", "\"fullscreen\": 2")) return "pantalla completa";
-	if (opt_fullscreen && cmd_has("hyprctl -j activewindow 2>/dev/null", "\"fullscreen\": 1")) return "pantalla completa";
-	if (opt_games && game_running()) return "juego";
+	if (opt_pads && mono() - last_pad < opt_minutes * 60) return "gamepad in use";
+	if (opt_media && cmd_has("playerctl -a status 2>/dev/null", "Playing")) return "media playing";
+	if (opt_fullscreen && cmd_has("hyprctl -j activewindow 2>/dev/null", "\"fullscreen\": 2")) return "fullscreen window";
+	if (opt_fullscreen && cmd_has("hyprctl -j activewindow 2>/dev/null", "\"fullscreen\": 1")) return "fullscreen window";
+	if (opt_games && game_running()) return "game running";
 	return NULL;
 }
 
@@ -792,18 +817,18 @@ static void scan_pads(void) {
 
 static int daemon_main(void) {
 	const char *rt = getenv("XDG_RUNTIME_DIR");
-	char lockp[512]; snprintf(lockp, sizeof lockp, "%s/latido-daemon.lock", rt ? rt : "/tmp");
+	char lockp[512]; snprintf(lockp, sizeof lockp, "%s/" NAME "-daemon.lock", rt ? rt : "/tmp");
 	int lfd = open(lockp, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-	if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB)) { fprintf(stderr, "latido: el vigilante ya está en marcha\n"); return 0; }
+	if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB)) { fprintf(stderr, NAME ": the daemon is already running\n"); return 0; }
 	signal(SIGCHLD, SIG_IGN); // sin zombis
-	dbg = getenv("LATIDO_DEBUG") != NULL;
+	dbg = getenv("HEARTBEAT_DEBUG") || getenv("LATIDO_DEBUG");
 
 	dpy = wl_display_connect(NULL);
-	if (!dpy) { fprintf(stderr, "latido: sin Wayland\n"); return 1; }
+	if (!dpy) { fprintf(stderr, NAME ": no Wayland display\n"); return 1; }
 	struct wl_registry *reg = wl_display_get_registry(dpy);
 	wl_registry_add_listener(reg, &d_reg, NULL);
 	wl_display_roundtrip(dpy);
-	if (!idle_notifier || !seat) { fprintf(stderr, "latido: el compositor no avisa de la inactividad\n"); return 1; }
+	if (!idle_notifier || !seat) { fprintf(stderr, NAME ": the compositor has no ext-idle-notify\n"); return 1; }
 
 	struct stat st; time_t conf_mtime = 0;
 	if (!stat(conf_path, &st)) conf_mtime = st.st_mtime;
@@ -852,12 +877,12 @@ static int daemon_main(void) {
 		if (is_idle && !child && mono() - last_check >= 15) {
 			last_check = mono();
 			const char *why = blocked();
-			if (dbg) fprintf(stderr, "latido: %s\n", why ? why : "salta");
+			if (dbg) fprintf(stderr, NAME ": %s\n", why ? why : "starting");
 			if (!why) {
 				child = fork();
 				if (child == 0) {
 					setsid();
-					execl("/proc/self/exe", "latido", (char *)NULL);
+					execl("/proc/self/exe", NAME, (char *)NULL);
 					_exit(127);
 				}
 				if (child < 0) child = 0;
@@ -868,13 +893,16 @@ static int daemon_main(void) {
 }
 
 static void usage(void) {
-	puts("latido --daemon   (vigilante: salta tras los minutos de inactividad de latido.conf)");
-	puts("latido [--lock|--no-lock] [--heart SALIDA] [--fps N] [--bpm N] [--speed PX/S] [--font PATRÓN|RUTA] [--font-size PX] [--image PNG] [--tilt GRADOS] [--timeout S]");
+	puts(NAME "            show the screensaver now");
+	puts(NAME " --daemon   start it after the idle time in " NAME ".conf");
+	puts("options: [--lock|--no-lock] [--heart OUTPUT] [--fps N] [--bpm N] [--speed PX/S] [--font PATTERN|PATH]");
+	puts("         [--font-size PX] [--image PNG] [--tilt DEGREES] [--timeout S]");
+	puts("settings: ~/.config/" NAME "/" NAME ".conf");
 	exit(0);
 }
 
 int main(int argc, char **argv) {
-	load_config(); // ~/.config/latido/latido.conf; lo de la línea de órdenes manda sobre él
+	load_config(); // el .conf; lo de la línea de órdenes manda sobre él
 	bool daemon = false;
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -897,29 +925,29 @@ int main(int argc, char **argv) {
 	}
 
 	if (daemon) return daemon_main();
-	test_type = getenv("LATIDO_TEST_TYPE");
+	test_type = getenv("HEARTBEAT_TEST_TYPE"); if (!test_type) test_type = getenv("LATIDO_TEST_TYPE");
 	signal(SIGCHLD, SIG_DFL); // el vigilante lo ignora y se hereda; aquí hace falta esperar a unix_chkpwd
 	if (opt_lock) {
 		struct passwd *pwd = getpwuid(getuid());
-		if (!pwd) { fprintf(stderr, "latido: no sé quién es el usuario\n"); return 1; }
+		if (!pwd) { fprintf(stderr, NAME ": unknown user\n"); return 1; }
 		snprintf(user_name, sizeof user_name, "%s", pwd->pw_name);
 		chk_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 		pthread_t th; pthread_create(&th, NULL, checker, NULL); pthread_detach(th);
 	}
 	// una sola instancia
 	const char *rt = getenv("XDG_RUNTIME_DIR");
-	char lockp[512]; snprintf(lockp, sizeof lockp, "%s/latido.lock", rt ? rt : "/tmp");
+	char lockp[512]; snprintf(lockp, sizeof lockp, "%s/" NAME ".lock", rt ? rt : "/tmp");
 	int lfd = open(lockp, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
 	if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB)) return 0;
 
 	t0 = mono();
 	wl_list_init(&outputs);
 	dpy = wl_display_connect(NULL);
-	if (!dpy) { fprintf(stderr, "latido: sin Wayland\n"); return 1; }
+	if (!dpy) { fprintf(stderr, NAME ": no Wayland display\n"); return 1; }
 	struct wl_registry *reg = wl_display_get_registry(dpy);
 	wl_registry_add_listener(reg, &reg_listener, NULL);
 	wl_display_roundtrip(dpy);
-	if (!compositor || !layer_shell) { fprintf(stderr, "latido: el compositor no tiene layer-shell\n"); return 1; }
+	if (!compositor || !layer_shell) { fprintf(stderr, NAME ": the compositor has no layer-shell\n"); return 1; }
 	struct output *o;
 	wl_list_for_each(o, &outputs, link) if (!o->xdg && xdg_mgr) {
 		o->xdg = zxdg_output_manager_v1_get_xdg_output(xdg_mgr, o->wl);
@@ -933,7 +961,7 @@ int main(int argc, char **argv) {
 	EGLint cattr[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
 	                   EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 0, EGL_NONE };
 	EGLint nc;
-	if (!eglChooseConfig(edpy, cattr, &ecfg, 1, &nc) || nc < 1) { fprintf(stderr, "latido: sin config EGL\n"); return 1; }
+	if (!eglChooseConfig(edpy, cattr, &ecfg, 1, &nc) || nc < 1) { fprintf(stderr, NAME ": no EGL config\n"); return 1; }
 	EGLint xattr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
 	ectx = eglCreateContext(edpy, ecfg, EGL_NO_CONTEXT, xattr);
 	eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ectx);
@@ -943,7 +971,7 @@ int main(int argc, char **argv) {
 	load_image();
 
 	if (opt_lock) {
-		if (!lock_mgr) { fprintf(stderr, "latido: el compositor no permite bloquear la sesión\n"); return 1; }
+		if (!lock_mgr) { fprintf(stderr, NAME ": the compositor has no ext-session-lock\n"); return 1; }
 		session_lock = ext_session_lock_manager_v1_lock(lock_mgr);
 		ext_session_lock_v1_add_listener(session_lock, &lock_listener, NULL);
 	}
