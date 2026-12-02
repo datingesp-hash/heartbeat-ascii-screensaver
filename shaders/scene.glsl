@@ -330,6 +330,7 @@ void main(){
   float I=bg+.6*ring;
   vec3 col=mix(vec3(.35,0.,.04),vec3(1.,.06,.08),smoothstep(.1,.7,I));
   col=mix(col,vec3(1.,.38,.22),smoothstep(.75,1.3,ring)*.6);
+  if(uClock>.5)clockAt(gp,t,beat,ring,I,col); // detrás del corazón
   if(uHeartOn>.5&&(uHasImg>.5||uLock>.5)){ // sin imagen: solo el campo de contraseña
     vec2 q=(gp-uHeart)/uR;
     q/=1.+.045*lub+.025*dub;
@@ -459,7 +460,6 @@ void main(){
       }
     }
   }
-  if(uClock>.5)clockAt(gp,t,beat,ring,I,col);
   I=clamp(I,0.,1.);
   o=vec4(min(col*(.55+.65*I),vec3(1.)),I);
 }
